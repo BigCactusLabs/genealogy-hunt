@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SHARE_DIR="${LOCAL_OCR_HOME:-$HOME/.local/share/local-ocr}"
+VISION_BIN="$SHARE_DIR/vision-ocr"
+if [[ ! -x "$VISION_BIN" && -x "$SCRIPT_DIR/vision-ocr" ]]; then
+  VISION_BIN="$SCRIPT_DIR/vision-ocr"
+fi
+VENV_PY="$SHARE_DIR/.venv/bin/python"
+if [[ ! -x "$VENV_PY" && -x "$SCRIPT_DIR/.venv/bin/python" ]]; then
+  VENV_PY="$SCRIPT_DIR/.venv/bin/python"
+fi
+VLM_SCRIPT="$SHARE_DIR/vlm_ocr.py"
+if [[ ! -f "$VLM_SCRIPT" && -f "$SCRIPT_DIR/vlm_ocr.py" ]]; then
+  VLM_SCRIPT="$SCRIPT_DIR/vlm_ocr.py"
+fi
+
+usage() {
+  cat <<'EOF'
+local-ocr — 2-tier local OCR CLI for Apple Silicon
+
+Usage:
+  local-ocr fast|vision [options] <image|pdf|dir>...
+      Native macOS Apple Vision (Neural Engine, sub-second/page).
+      Options: --hand <print|script> (refuses script), --grep <regex>, --crop <dir>, --json, --fast, --dpi <N>, --jobs <N>
+
+  local-ocr vlm [options] <image|pdf|dir>...
+      Local MLX VLM OCR via mlx-vlm.
+      Options: -m|--model <glm|paddle|paddle-6bit|chandra|deepseek|lighton|heritage|kurrent|hf-id|dir>
+               --prompt <text>, --max-tokens <N>, --max-dim <px>, --grep <regex>
+               --region <x0,y0,x1,y1>  crop to page fractions before tiling
+               --tiles <N|ROWSxCOLS>   strips or grid for dense sheets
+               --repetition-penalty <f>
+      kurrent: 19th-c. German Kurrent & Central European manuscripts (LightOnOCR-3-1B)
+      chandra / heritage: cursive and English historical handwriting (crop with --region first)
+      lighton: general pages, forms, tables (LightOnOCR-3-4B)
+
+  local-ocr text <pdf>...
+      Extract embedded PDF text layer via pdftotext (instant).
+
+Examples:
+  local-ocr fast --grep "Smith|Miller" --crop /tmp/crops/ ./scans/
+  local-ocr vlm -m glm invoice.pdf
+  local-ocr vlm -m chandra --region 0,0.15,0.45,0.6 --tiles 2 1950-census-sheet.jpg
+  local-ocr vlm -m heritage letter-1862.jpg
+EOF
+}
+
+if [[ $# -lt 1 ]]; then
+  usage
+  exit 1
+fi
+
+cmd="$1"
+shift
+
+case "$cmd" in
+  fast|vision)
+    hand_args=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --hand=script)
+          echo "local-ocr fast: refused --hand=script (Apple Vision fails on handwriting; use 'local-ocr vlm -m kurrent|heritage|chandra --region ...')" >&2
+          exit 2
+          ;;
+        --hand=print)
+          shift
+          ;;
+        --hand)
+          if [[ $# -lt 2 ]]; then
+            echo "local-ocr fast: --hand requires print or script" >&2
+            exit 2
+          fi
+          if [[ "$2" == "script" ]]; then
+            echo "local-ocr fast: refused --hand script (Apple Vision fails on handwriting; use 'local-ocr vlm -m kurrent|heritage|chandra --region ...')" >&2
+            exit 2
+          elif [[ "$2" == "print" ]]; then
+            shift 2
+          else
+            echo "local-ocr fast: invalid --hand '$2' (expected print or script)" >&2
+            exit 2
+          fi
+          ;;
+        *)
+          hand_args+=("$1")
+          shift
+          ;;
+      esac
+    done
+    if [[ ! -x "$VISION_BIN" ]]; then
+      echo "local-ocr fast: vision-ocr binary not found at $VISION_BIN (run local-ocr/install.sh first)" >&2
+      exit 1
+    fi
+    exec "$VISION_BIN" "${hand_args[@]}"
+    ;;
+  vlm)
+    if [[ ! -x "$VENV_PY" ]]; then
+      echo "local-ocr vlm: Python venv not found at $VENV_PY (run local-ocr/install.sh first)" >&2
+      exit 1
+    fi
+    exec "$VENV_PY" "$VLM_SCRIPT" "$@"
+    ;;
+  text)
+    for f in "$@"; do
+      echo "=== $f ==="
+      pdftotext -layout "$f" -
+    done
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    echo "local-ocr: unknown subcommand '$cmd' (use fast, vlm, or text)" >&2
+    exit 1
+    ;;
+esac

@@ -7,6 +7,7 @@ logic onto the canonical `data/` store. Pure Python standard library only.
 """
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,15 +63,27 @@ LOCAL_VLM_MODEL_PATTERNS = {
 
 
 def detect_installed_vlm_models(hf_cache_dir: Path | None = None) -> set[str]:
-    """Detect locally cached historical handwriting VLM models in HuggingFace hub cache."""
+    """Detect locally cached historical handwriting VLM models in HF hub and local-ocr/models."""
     hub = hf_cache_dir or (Path.home() / ".cache" / "huggingface" / "hub")
     installed: set[str] = set()
-    if not hub.exists():
-        return installed
-    try:
-        entries = [p.name for p in hub.iterdir() if p.is_dir() and p.name.startswith("models--")]
-    except OSError:
-        return installed
+    entries: list[str] = []
+    if hub.exists():
+        try:
+            entries.extend(p.name for p in hub.iterdir() if p.is_dir() and p.name.startswith("models--"))
+        except OSError:
+            pass
+    if hf_cache_dir is None:
+        local_models_env = os.environ.get("LOCAL_OCR_MODELS_DIR")
+        if local_models_env:
+            local_models_dir = Path(local_models_env).expanduser()
+        else:
+            local_home = Path(os.environ.get("LOCAL_OCR_HOME", str(Path.home() / ".local" / "share" / "local-ocr"))).expanduser()
+            local_models_dir = local_home / "models"
+        if local_models_dir.exists():
+            try:
+                entries.extend(p.name for p in local_models_dir.iterdir() if p.is_dir())
+            except OSError:
+                pass
     for model_key, needles in LOCAL_VLM_MODEL_PATTERNS.items():
         for entry in entries:
             if any(needle in entry for needle in needles):

@@ -6,3 +6,6 @@ __pycache__/
 .venv/
 .gen/
 *.sqlite
+local-ocr/vision-ocr
+local-ocr/models/
+local-ocr/.venv/

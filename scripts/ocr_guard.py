@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guardrail wrapper around an optional local-ocr CLI (~/.local/bin/local-ocr) for genealogy scans.
+"""Guardrail wrapper around the bundled local-ocr CLI (local-ocr/ or ~/.local/bin/local-ocr) for genealogy scans.
 
 Enforces mandatory --hand print|script, strict script/print model allowlists,
 mandatory --region (or --pre-cropped) for script HTR, bounded explicit file
@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -29,6 +30,23 @@ if str(_SCRIPT_DIR) not in sys.path:
 import archive_fetch  # noqa: E402
 
 DEFAULT_LOCAL_OCR = Path.home() / ".local" / "bin" / "local-ocr"
+BUNDLED_LOCAL_OCR = _SCRIPT_DIR.parent / "local-ocr" / "local-ocr"
+
+
+def resolve_local_ocr_bin(explicit: str | Path | None = None) -> str:
+    if explicit:
+        return str(Path(explicit).expanduser())
+    env_bin = os.environ.get("LOCAL_OCR_BIN")
+    if env_bin:
+        return str(Path(env_bin).expanduser())
+    on_path = shutil.which("local-ocr")
+    if on_path:
+        return on_path
+    if DEFAULT_LOCAL_OCR.exists():
+        return str(DEFAULT_LOCAL_OCR)
+    if BUNDLED_LOCAL_OCR.exists():
+        return str(BUNDLED_LOCAL_OCR)
+    return str(DEFAULT_LOCAL_OCR)
 DEFAULT_VLM_MAX_BATCH = 20
 VALID_IMAGE_OR_PDF = {"jpg", "png", "gif", "webp", "tif", "bmp", "pdf"}
 SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp", ".gif", ".pdf"}
@@ -303,7 +321,7 @@ def run_ocr(
                         "exit_code": 2,
                     }
 
-    ocr_bin = str(local_ocr_bin or os.environ.get("LOCAL_OCR_BIN") or DEFAULT_LOCAL_OCR)
+    ocr_bin = resolve_local_ocr_bin(local_ocr_bin)
     if not Path(ocr_bin).exists() and runner is None:
         return {
             "status": "error",

@@ -832,6 +832,24 @@ class OcrGuardTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("merge chain", reason)
 
+    def test_bundled_local_ocr_cli_help_and_script_refusal(self):
+        bundled = SCRIPTS_DIR.parent / "local-ocr" / "local-ocr"
+        vlm_py = SCRIPTS_DIR.parent / "local-ocr" / "vlm_ocr.py"
+        self.assertTrue(bundled.exists(), "bundled local-ocr/local-ocr missing")
+        self.assertTrue(vlm_py.exists(), "bundled local-ocr/vlm_ocr.py missing")
+
+        p_help = subprocess.run([str(bundled), "--help"], capture_output=True, text=True)
+        self.assertEqual(p_help.returncode, 0, p_help.stderr)
+        self.assertIn("local-ocr fast|vision", p_help.stdout)
+
+        p_refuse = subprocess.run([str(bundled), "fast", "--hand", "script", "dummy.jpg"], capture_output=True, text=True)
+        self.assertEqual(p_refuse.returncode, 2)
+        self.assertIn("refused --hand script", p_refuse.stderr)
+
+        p_vlm_help = subprocess.run([sys.executable, str(vlm_py), "--help"], capture_output=True, text=True)
+        self.assertEqual(p_vlm_help.returncode, 0, p_vlm_help.stderr)
+        self.assertIn("--region", p_vlm_help.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

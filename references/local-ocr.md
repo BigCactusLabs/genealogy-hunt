@@ -1,6 +1,6 @@
-# Local OCR & Historical HTR (Optional `local-ocr` + `gen ocr`)
+# Local OCR & Historical HTR (`local-ocr` + `gen ocr`)
 
-`gen ocr` wraps a separate, optional Apple Silicon CLI (`local-ocr`, installed independently at `~/.local/bin/local-ocr` and not bundled in this repo) so scans can be filtered and transcribed locally before loading images into model context. All other `gen` commands work without `local-ocr`.
+`gen ocr` wraps the bundled Apple Silicon CLI in [`local-ocr/`](../local-ocr/README.md) (install with `~/.local/share/genealogy-hunt/local-ocr/install.sh`) so scans can be filtered and transcribed locally before loading images into model context. All other `gen` commands work without installing `local-ocr`.
 
 **OCR output is a locator and draft, never Direct evidence.** A reading becomes `read_method: "image"` only after a human or multimodal vision pass confirms the quoted text on a tight crop of the original image.
 

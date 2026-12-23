@@ -33,6 +33,12 @@ Make sure `~/.local/bin` is on your `PATH`, then verify your setup from inside y
 gen doctor --root .
 ```
 
+Optional: on Apple Silicon macOS, install the bundled two-tier local OCR/HTR CLI (Apple Vision + MLX handwriting models):
+
+```sh
+~/.local/share/genealogy-hunt/local-ocr/install.sh
+```
+
 To start a session with a coding agent, copy the prompt from [bigcactuslabs.xyz/prompts/family-history/](https://bigcactuslabs.xyz/prompts/family-history/) (or hand your agent `https://bigcactuslabs.xyz/prompts/family-history.md`).
 
 ## Requirements
@@ -41,7 +47,7 @@ To start a session with a coding agent, copy the prompt from [bigcactuslabs.xyz/
 - **Optional:**
   - `Pillow` — enables `gen scan crop`, `montage`, `strips`, `--enhance`, and `info`.
   - `duckdb` — faster zero-ETL SQL in `gen query` (falls back to built-in SQLite automatically).
-  - `local-ocr` — separate, optional Apple Silicon CLI (not bundled in this repo) wrapped by `gen ocr` for local Vision/MLX OCR and historical handwriting models (`kurrent`, `heritage`, `chandra`). Every other `gen` command works without it.
+  - `local-ocr` — bundled under [`local-ocr/`](local-ocr/README.md) for Apple Silicon macOS (Apple Vision fast print sweeps + MLX historical handwriting models `kurrent`, `heritage`, `chandra`); install with `~/.local/share/genealogy-hunt/local-ocr/install.sh`. Every other `gen` command works without it.
   - `node` + `playwright-core` — optional browser smoke checks during test runs.
 
 ## CLI reference
@@ -77,6 +83,12 @@ Archive fetching, microfilm imaging & OCR
 ```text
 genealogy-hunt/
 ├── SKILL.md                      # Agent skill instructions and worker brief template
+├── local-ocr/
+│   ├── README.md                 # Apple Silicon local OCR/HTR install and model guide
+│   ├── install.sh                # Compiles vision-ocr.swift and sets up MLX VLM venv
+│   ├── local-ocr                 # Two-tier CLI entrypoint (fast / vlm / text)
+│   ├── vision-ocr.swift          # Native macOS Apple Vision Neural Engine OCR
+│   └── vlm_ocr.py                # Local MLX VLM runner with region crop and tiling
 ├── references/
 │   ├── schema.md                 # Canonical JSON/JSONL schema and Finding Packet contract
 │   ├── archives.md               # Open archive APIs, quirks, and regional access notes
