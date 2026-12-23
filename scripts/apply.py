@@ -1107,7 +1107,20 @@ def _apply_packet_locked(
     now = schema.utc_now_iso()
 
     # 8. Append ledgers with typed resolution
+    atomic_field_re = re.compile(
+        r"^(?:(?:birth|death|burial)_?(?:place|location)|(?:birth|death)_?year|sex|father|mother)$"
+    )
+    compound_val_re = re.compile(r";|\b(?:estimated|from age|father\s+\w+|mother\s+\w+)\b", re.I)
     for entry, cid in zip(packet.get("claims") or [], claim_ids):
+        norm_field = re.sub(r"[\s-]+", "_", str(entry["field"]).strip().lower())
+        val_str = str(entry["value"]).strip()
+        if atomic_field_re.match(norm_field) and (
+            ";" in val_str or len(val_str) > 60 or compound_val_re.search(val_str)
+        ):
+            warnings.append(
+                f"claim {cid} ({entry['field']}): keep single-value claim 'value' atomic "
+                f"(got {val_str!r}); put verbatim wording in 'quote' and extra facts in separate claims to avoid false conflicts."
+            )
         store.claims.append(
             {
                 "id": cid,

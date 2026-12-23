@@ -4,12 +4,14 @@ multi-packet apply, rebuild, opt-in gdz export, query table/csv, cache clean, sc
 """
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
@@ -312,6 +314,143 @@ class CliV2Tests(unittest.TestCase):
         for st_item in s_res["strips"]:
             self.assertTrue(Path(st_item["path"]).exists())
             self.assertGreater(st_item["crop_size"][1], 200)  # includes overlap
+
+    def test_scan_reels_rejects_leading_wildcard_and_allows_override(self) -> None:
+        from unittest import mock
+
+        self.assertEqual(
+            census_scan.find_leading_wildcards("identifier:*example* AND title:?census"),
+            ["*example*", "?census"],
+        )
+        self.assertEqual(
+            census_scan.find_leading_wildcards("identifier:populationschedu* AND title:Ohio"),
+            [],
+        )
+
+        with mock.patch.object(census_scan.archive_fetch, "fetch_url") as m_fetch:
+            args = census_scan.build_parser().parse_args([
+                "reels", "--query", "identifier:*example*", "--project", "demo",
+            ])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = args.func(args)
+            self.assertEqual(rc, 2)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["status"], "error")
+            self.assertEqual(payload["leading_wildcards"], ["*example*"])
+            self.assertEqual(m_fetch.call_count, 0)
+
+        cache_json = Path(self.tmp.name) / "reels.json"
+        cache_json.write_text(json.dumps({"response": {"numFound": 1, "docs": [{"identifier": "reel1"}]}}), encoding="utf-8")
+        with mock.patch.object(
+            census_scan.archive_fetch,
+            "fetch_url",
+            return_value={"status": "ok", "cache_path": str(cache_json)},
+        ) as m_fetch:
+            args_ok = census_scan.build_parser().parse_args([
+                "reels", "--query", "identifier:*example*", "--allow-leading-wildcard", "--project", "demo",
+            ])
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = args_ok.func(args_ok)
+            self.assertEqual(rc2, 0)
+            self.assertEqual(m_fetch.call_count, 1)
+
+    def test_scan_fetch_leaves_default_width_full_flag_and_warning(self) -> None:
+        from unittest import mock
+
+        out_dir = Path(self.tmp.name) / "leaves_w"
+        fake_ok = {"status": "ok", "bytes": 24, "media_kind": "jpg", "cached": False}
+
+        # Default width is 2000 with no warning.
+        with mock.patch.object(census_scan.archive_fetch, "fetch_url", return_value=fake_ok) as m_fetch:
+            args = census_scan.build_parser().parse_args([
+                "fetch-leaves", "reelX", "--leaves", "10", "--project", "t", "--run-id", "r1", "--out-dir", str(out_dir),
+            ])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = args.func(args)
+            self.assertEqual(rc, 0)
+            s = json.loads(buf.getvalue())
+            self.assertEqual(s["width"], "2000")
+            self.assertNotIn("warning", s)
+            self.assertTrue(m_fetch.call_args[0][0].endswith("/page/n10_w2000.jpg"))
+            self.assertTrue(s["fetched"][0]["path"].endswith("reelX_w2000_n0010.jpg"))
+
+        # --full fetches full original with no warning for <=10 leaves.
+        with mock.patch.object(census_scan.archive_fetch, "fetch_url", return_value=fake_ok) as m_fetch:
+            args = census_scan.build_parser().parse_args([
+                "fetch-leaves", "reelX", "--leaves", "10", "--full", "--project", "t", "--run-id", "r2", "--out-dir", str(out_dir),
+            ])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = args.func(args)
+            self.assertEqual(rc, 0)
+            s = json.loads(buf.getvalue())
+            self.assertEqual(s["width"], "full")
+            self.assertNotIn("warning", s)
+            self.assertTrue(m_fetch.call_args[0][0].endswith("/page/n10.jpg"))
+
+        # --full on >10 leaves succeeds but emits a sweep bandwidth warning.
+        with mock.patch.object(census_scan.archive_fetch, "fetch_url", return_value=fake_ok):
+            args = census_scan.build_parser().parse_args([
+                "fetch-leaves", "reelX", "--leaves", "1-12", "--full", "--max-pages", "12",
+                "--project", "t", "--run-id", "r3", "--out-dir", str(out_dir),
+            ])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = args.func(args)
+            self.assertEqual(rc, 0)
+            s = json.loads(buf.getvalue())
+            self.assertIn("warning", s)
+            self.assertIn("2000", s["warning"])
+
+    def test_validate_warns_on_non_atomic_single_value_claim(self) -> None:
+        pkt_warn = Path(self.tmp.name) / "warn_claim.packet.json"
+        pkt_warn.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "worker_id": "w-atomic",
+                "created_at": "2026-12-23T12:00:00Z",
+                "new_sources": [
+                    {"temp_id": "$s1", "title": "1906 Marriage Index", "source_class": "derivative", "info_class": "secondary", "read_method": "index", "mentions_living": False, "files": []}
+                ],
+                "new_people": [],
+                "new_families": [],
+                "person_updates": [],
+                "claims": [
+                    {
+                        "temp_id": "$c1",
+                        "source_id": "$s1",
+                        "persona_name": "Jane Example",
+                        "person_id": "P-0001",
+                        "field": "birthplace",
+                        "value": "Ohio; birth year 1882 estimated from age 24",
+                        "quote": "Birth 1882 Estimated, Ohio",
+                        "read_method": "index",
+                    }
+                ],
+                "decisions": [],
+                "searches": [],
+                "associates": [],
+                "merges": [],
+            }),
+            encoding="utf-8",
+        )
+        rc, rep = cli_ops.validate_packets(self.root, [pkt_warn])
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("atomic" in w for w in rep["results"][0]["warnings"]))
+
+        pkt_clean = Path(self.tmp.name) / "clean_claim.packet.json"
+        pkt_clean.write_text(
+            pkt_warn.read_text(encoding="utf-8").replace(
+                "Ohio; birth year 1882 estimated from age 24", "Ohio"
+            ),
+            encoding="utf-8",
+        )
+        rc2, rep2 = cli_ops.validate_packets(self.root, [pkt_clean])
+        self.assertEqual(rc2, 0)
+        self.assertFalse(any("atomic" in w for w in rep2["results"][0]["warnings"]))
 
 
 if __name__ == "__main__":

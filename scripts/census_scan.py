@@ -33,6 +33,14 @@ except ImportError:
     HAS_PIL = False
 
 VALID_IMAGE_KINDS = {"jpg", "png", "gif", "webp", "tif", "bmp"}
+DEFAULT_SWEEP_WIDTH = 2000
+FULL_RES_SWEEP_WARN_THRESHOLD = 10
+_LEADING_WILDCARD_RE = re.compile(r"(?:^|[\s:(])([*?][^\s)]*)")
+
+
+def find_leading_wildcards(query: str) -> list[str]:
+    """Return any Solr leading-wildcard tokens (e.g. *foo, identifier:*bar*) that time out archive.org."""
+    return [m.group(1) for m in _LEADING_WILDCARD_RE.finditer(query or "")]
 
 # Standard NARA American Soundex mapping.
 _SOUNDEX_MAP = {
@@ -564,6 +572,25 @@ def slice_strips(
 
 
 def _cmd_reels(args: argparse.Namespace) -> int:
+    leading = find_leading_wildcards(args.query)
+    if leading and not getattr(args, "allow_leading_wildcard", False):
+        print(
+            json.dumps(
+                {
+                    "status": "error",
+                    "query": args.query,
+                    "leading_wildcards": leading,
+                    "reason": (
+                        f"Leading wildcard {leading[0]!r} in --query causes archive.org/advancedsearch.php timeouts; "
+                        "use a prefix or exact term (e.g. identifier:populationschedu* or title:Ohio), "
+                        "or pass --allow-leading-wildcard to override."
+                    ),
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return 2
     qs = urllib.parse.urlencode(
         [
             ("q", args.query),
@@ -648,6 +675,10 @@ def _cmd_fetch_leaves(args: argparse.Namespace) -> int:
     if args.max_pages < 1:
         print(json.dumps({"status": "error", "reason": "--max-pages must be >= 1"}, indent=2))
         return 2
+    effective_width = 0 if getattr(args, "full", False) else args.width
+    if effective_width < 0:
+        print(json.dumps({"status": "error", "reason": "--width must be >= 0"}, indent=2))
+        return 2
 
     ident = args.archive_org_id.strip()
     safe_ident = archive_fetch._sanitize_name(ident)
@@ -664,7 +695,7 @@ def _cmd_fetch_leaves(args: argparse.Namespace) -> int:
     capped_leaves = leaves[: args.max_pages]
     cap_next_leaf: int | None = leaves[args.max_pages] if len(leaves) > args.max_pages else None
     stopped_reason: str | None = "max_pages_cap" if cap_next_leaf is not None else None
-    width_tag = str(args.width) if args.width and args.width > 0 else "full"
+    width_tag = str(effective_width) if effective_width > 0 else "full"
     exit_code = 0
     stop_status: str | None = None
     first_failed_leaf: int | None = None
@@ -675,7 +706,7 @@ def _cmd_fetch_leaves(args: argparse.Namespace) -> int:
     errors: list[dict[str, Any]] = []
 
     for leaf in capped_leaves:
-        suffix = f"_w{args.width}" if args.width and args.width > 0 else ""
+        suffix = f"_w{effective_width}" if effective_width > 0 else ""
         url = f"https://archive.org/download/{urllib.parse.quote(ident, safe='')}/page/n{leaf}{suffix}.jpg"
         dest = out_dir / f"{safe_ident}_w{width_tag}_n{leaf:04d}.jpg"
         if not args.no_cache and dest.exists():
@@ -728,7 +759,7 @@ def _cmd_fetch_leaves(args: argparse.Namespace) -> int:
         exit_code = 0
         resume_cursor = cap_next_leaf
 
-    summary = {
+    summary: dict[str, Any] = {
         "status": status,
         "archive_org_id": ident,
         "width": width_tag,
@@ -742,6 +773,12 @@ def _cmd_fetch_leaves(args: argparse.Namespace) -> int:
         "stopped_reason": stopped_reason,
         "resume_cursor": resume_cursor,
     }
+    if effective_width == 0 and len(capped_leaves) > FULL_RES_SWEEP_WARN_THRESHOLD:
+        summary["warning"] = (
+            f"Full-resolution (--full / --width 0) requested for {len(capped_leaves)} leaves; "
+            f"prefer default --width {DEFAULT_SWEEP_WIDTH} (or 1600 for Soundex) for initial sweeps "
+            "and --full only for confirmed hits."
+        )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return exit_code
 
@@ -819,7 +856,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     sp_reels = sub.add_parser("reels", help="Search archive.org NARA census or Soundex reels")
-    sp_reels.add_argument("--query", required=True, help="archive.org advancedsearch query")
+    sp_reels.add_argument("--query", required=True, help="archive.org advancedsearch query (prefix/exact; no leading wildcards)")
+    sp_reels.add_argument("--allow-leading-wildcard", action="store_true", help="Override leading-wildcard timeout guard")
     sp_reels.add_argument("--rows", type=int, default=25)
     sp_reels.add_argument("--project", default="default")
     sp_reels.add_argument("--run-id", default=None)
@@ -839,7 +877,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp_leaves.add_argument("archive_org_id")
     sp_leaves.add_argument("--leaves", required=True, help="Range/list e.g. 100-120 or 100,105,110")
     sp_leaves.add_argument("--step", type=int, default=1)
-    sp_leaves.add_argument("--width", type=int, default=5000, help="Width suffix (_w<N>); pass 0 for full original")
+    sp_leaves.add_argument(
+        "--width",
+        type=int,
+        default=DEFAULT_SWEEP_WIDTH,
+        help=f"Width suffix (_w<N>) for sweeps (default: {DEFAULT_SWEEP_WIDTH}; 1600 for Soundex; 0 or --full for original)",
+    )
+    sp_leaves.add_argument(
+        "--full",
+        action="store_true",
+        help="Fetch full-resolution originals (alias for --width 0; use on confirmed hits rather than broad sweeps)",
+    )
     sp_leaves.add_argument("--project", required=True)
     sp_leaves.add_argument("--run-id", required=True)
     sp_leaves.add_argument("--max-pages", type=int, default=30)

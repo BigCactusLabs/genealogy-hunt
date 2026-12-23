@@ -33,7 +33,7 @@ Read before running a research wave:
 2. **Bootstrap (new projects):** `gen init --root <proj> --project <slug> --title "..." --proband "..."` — creates `data/`, `sources/`, `exports/`, `research-logs/`, and `.gitignore`. External raw downloads and derived OCR/montages stay in `~/.cache/genealogy/<project>/`.
 3. **Bounded Research Waves (2–3 concurrent workers by default):** Partition by distinct archive/host seam. Give each worker a task-typed cap (e.g., `--max-requests 80`, `--max-pages 30`, tight `--region` crops; override per-host defaults with `--max-host-requests <N>` on a fresh `--run-id` when approved) and require a `resume_cursor` on any capped or blocked sweep.
    - Fetch URLs: `gen fetch "<url>" --project <slug> --run-id <id> --max-requests 80 [--max-host-requests <N>] [--deceased-verified | --person-id P-XXXX --root <proj>]` (exit `3` = blocked/human handoff, `4` = budget cap; `deceased_only` hosts require verified deceased subject).
-   - Scan census/Soundex: `gen scan reels|reel-meta|fetch-leaves|crop|montage|strips|info|soundex|dm-soundex` (`--enhance` contrast-stretches faint ink on `crop`/`montage`/`strips` without altering originals).
+   - Scan census/Soundex: `gen scan reels|reel-meta|fetch-leaves|crop|montage|strips|info|soundex|dm-soundex` (prefix/exact queries in `reels` — no leading wildcards `*...*`; sweep leaves at default `--width 2000` or `--width 1600` for Soundex, and re-fetch ONLY confirmed hits with `--full` / `--width 0`; wait for `fetch-leaves` to exit or check arrival with `test -f` instead of polling JPGs with `Read`; `--enhance` contrast-stretches faint ink on `crop`/`montage`/`strips` without altering originals).
    - Local OCR/HTR: `gen ocr --hand print|script [-m fast|text|glm|kurrent|heritage|chandra] (--region x0,y0,x1,y1 | --pre-cropped) --project <slug> <file1> [file2 ...]` (VLM mode accepts bounded explicit batches up to `--max-batch 20` so the MLX model loads once per batch; still refuses directories and multi-page PDFs/TIFFs).
    - Worker self-check: `gen validate <packet.json> --root <proj>` (read-only schema, reference, privacy & duplicate validation before returning).
 4. **Lead Adjudication, Apply & Rebuild:** Review each packet's claims/crops, record identity rulings, then run:
@@ -58,7 +58,9 @@ RULES:
 - Backward-only: do not chase descendants or collateral lines forward.
 - Living/SSN firewall: deceased only; never search living persons; set mentions_living on every source/file.
 - Read references/archives.md section <region> before fetching. Do NOT touch blocked hosts (exit 3 -> log outcome:"blocked").
-- Use montages (gen scan montage [--enhance]) or strips (gen scan strips) to scan leaves; inspect only shortlisted tight crops visually.
+- Sweep leaves at default --width 2000 (1600 for Soundex) and re-fetch ONLY confirmed hits with --full; never use leading wildcards (*...*) in gen scan reels --query.
+- Wait for gen scan fetch-leaves to exit (or check with test -f) before reading JPGs — never poll missing leaf files with Read. Use montages/strips first; inspect only tight crops.
+- Keep single-value claim fields (birthplace, sex, father, mother, birth_year) atomic; put verbatim wording in quote and extra facts in separate claims.
 - OCR misses are outcome:"ocr_only" (never "none"). Record exact model_version + coverage + resume_cursor.
 - Save NO drafts inside <proj>/sources/ and do NOT edit <proj>/data/ or ad-hoc working note folders.
 OUTPUT: Write ONE valid Finding Packet JSON (references/schema.md) using $p/$f/$s/$c/$d temp IDs:

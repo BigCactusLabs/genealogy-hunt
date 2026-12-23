@@ -174,7 +174,7 @@ External scratch & download cache lives outside every repo at:
 ### 5. Append-Only JSONL Ledgers
 
 - **`data/claims.jsonl`** (what a source states about a persona):
-  `id` (`C-0001`), `source_id`, `persona_name`, `person_id` (nullable), `field`, `value`, `quote`, `read_method`, `model_version` (nullable), `crop_path` (nullable), `created_at`.
+  `id` (`C-0001`), `source_id`, `persona_name`, `person_id` (nullable), `field`, `value`, `quote`, `read_method`, `model_version` (nullable), `crop_path` (nullable), `created_at`. Keep single-value identity fields (`birthplace`, `deathplace`, `burial_place`, `sex`, `father`, `mother`, `birth_year`, `death_year`) atomic in `value` (e.g. `"Ohio"`); put verbatim wording in `quote` and extra facts in separate claims so `tree.json` does not emit false conflicts.
 - **`data/decisions.jsonl`** (identity & link adjudications):
   `id` (`D-0001`), `target` (`P-xxxx` | `F-xxxx` | `edge:P-xxxx->F-yyyy`), `ruling` (`accept|reject|tentative|merge|split`), `confidence` (`confirmed|probable|candidate`), `supporting_claims`, `conflicting_claims`, `supersedes` (nullable), `rationale`, `decided_by` (`lead|human`), `decided_at`.
 - **`data/searches.jsonl`** (negative-search, block, and resume ledger):
