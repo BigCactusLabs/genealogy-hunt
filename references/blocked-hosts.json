@@ -1,0 +1,192 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-23",
+  "default_min_delay_sec": 2.0,
+  "hosts": {
+    "matricula-online.eu": {
+      "policy": "by_hand_only",
+      "reason": "Terms of use explicitly prohibit scripts, crawlers, scrapers, headless browsers, AI agents, and bulk register downloads."
+    },
+    "data.matricula-online.eu": {
+      "policy": "by_hand_only",
+      "reason": "Terms of use explicitly prohibit automated or AI-agent retrieval."
+    },
+    "ancestry.com": {
+      "policy": "by_hand_only",
+      "reason": "Login/subscription paywall; May 2026 ToS prohibits AI agents and automated harvesting."
+    },
+    "myheritage.com": {
+      "policy": "by_hand_only",
+      "reason": "Login/subscription paywall; May 2026 ToS prohibits AI agents and automated collection."
+    },
+    "familysearch.org": {
+      "policy": "by_hand_only",
+      "reason": "Login-gated records & Full-Text Search; ToS prohibits automated scraping and personal API keys are rejected. Use as human research step."
+    },
+    "archion.de": {
+      "policy": "by_hand_only",
+      "reason": "Paid pass downloads; terms forbid automated scraping."
+    },
+    "scotlandspeople.gov.uk": {
+      "policy": "by_hand_only",
+      "reason": "Login/paid credit portal."
+    },
+    "freecen.org.uk": {
+      "policy": "by_hand_only",
+      "reason": "Terms forbid automated access."
+    },
+    "freereg.org.uk": {
+      "policy": "by_hand_only",
+      "reason": "Terms forbid automated access."
+    },
+    "stevemorse.org": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt explicitly blocks AI agents."
+    },
+    "digi.archives.cz": {
+      "policy": "by_hand_only",
+      "reason": "Opava archive: robots.txt Disallow: / and CAPTCHA on images."
+    },
+    "aron.vychodoceskearchivy.cz": {
+      "policy": "by_hand_only",
+      "reason": "Zamrsk archive paused for workers after Dec 2026 AI-bot outage notice; human viewer only until verified."
+    },
+    "imgx.vychodoceskearchivy.cz": {
+      "policy": "by_hand_only",
+      "reason": "Zamrsk image host (paired with aron.vychodoceskearchivy.cz)."
+    },
+    "genealogycenter.info": {
+      "policy": "by_hand_only",
+      "reason": "429 + proof-of-work gate."
+    },
+    "nominatim.openstreetmap.org": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows automated /search scraping."
+    },
+    "akvz.de": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt restricts to index page."
+    },
+    "registers.nli.ie": {
+      "policy": "human_browser_only",
+      "reason": "NLI terms restrict automated scraping; use human browser or user-approved no-login browser automation."
+    },
+    "archives.vosges.fr": {
+      "policy": "by_hand_only",
+      "reason": "Protected by Anubis PoW gate."
+    },
+    "geneteka.genealodzy.pl": {
+      "policy": "by_hand_only",
+      "reason": "Serves synthetic placeholder rows to automated requests."
+    },
+    "loc.gov": {
+      "policy": "api_only",
+      "allowed_query_substring": "fo=json",
+      "min_delay_sec": 10.0,
+      "max_per_run": 40,
+      "skip_robots": false,
+      "reason": "HTML pages block with 429/403; use fo=json API and tile.loc.gov links returned by JSON, >=10s apart."
+    },
+    "www.loc.gov": {
+      "policy": "api_only",
+      "allowed_query_substring": "fo=json",
+      "min_delay_sec": 10.0,
+      "max_per_run": 40,
+      "skip_robots": true,
+      "reason": "HTML pages block with 429/403; use fo=json API >=10s apart."
+    },
+    "tile.loc.gov": {
+      "policy": "allow",
+      "min_delay_sec": 2.0,
+      "max_per_run": 60,
+      "skip_robots": false,
+      "reason": "Authorized image/text links returned by loc.gov fo=json API."
+    },
+    "archive.org": {
+      "policy": "allow",
+      "min_delay_sec": 1.5,
+      "max_per_run": 160,
+      "skip_robots": false,
+      "reason": "Public NARA microfilms, Soundex, directories, Reclaim The Records. Use census_scan.py instead of blind loops; redirects count ~2 requests per leaf."
+    },
+    "1950census.archives.gov": {
+      "policy": "allow",
+      "min_delay_sec": 1.0,
+      "max_per_run": 60,
+      "skip_robots": false,
+      "reason": "Official public NARA 1950 Census JSON & IIIF API."
+    },
+    "catalog.archives.gov": {
+      "policy": "allow",
+      "min_delay_sec": 1.0,
+      "max_per_run": 60,
+      "skip_robots": true,
+      "reason": "Official NARA Catalog API v2 & media."
+    },
+    "aad.archives.gov": {
+      "policy": "rate_limited",
+      "min_delay_sec": 8.0,
+      "max_per_run": 15,
+      "strip_ssn": true,
+      "deceased_only": true,
+      "skip_robots": false,
+      "reason": "NARA NUMIDENT: deceased only; strip SSNs at fetch boundary; never save raw dumps into sources/."
+    },
+    "api-census.nationalarchives.ie": {
+      "policy": "allow",
+      "min_delay_sec": 1.0,
+      "max_per_run": 60,
+      "skip_robots": true,
+      "reason": "Official Irish 1901/1911 Census JSON API."
+    },
+    "c26-api.nationalarchives.ie": {
+      "policy": "allow",
+      "min_delay_sec": 1.0,
+      "max_per_run": 60,
+      "skip_robots": true,
+      "reason": "Official Irish 1926 Census JSON API (opened April 2026)."
+    },
+    "api.openarch.nl": {
+      "policy": "allow",
+      "min_delay_sec": 0.5,
+      "max_per_run": 120,
+      "skip_robots": true,
+      "reason": "Official Open Archives API (limit 4 req/s; attribute source archive)."
+    },
+    "api.openarchieven.nl": {
+      "policy": "allow",
+      "min_delay_sec": 0.5,
+      "max_per_run": 120,
+      "skip_robots": true,
+      "reason": "Official Open Archives API alias (limit 4 req/s; attribute source archive)."
+    },
+    "news.google.com": {
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "skip_robots": false,
+      "reason": "Google News Archive newspaper tiles (1 req/sec max; never run parallel tile fetchers). Note: news.google.com/robots.txt currently disallows /newspapers (gen fetch exits 3)."
+    },
+    "books.google.com": {
+      "policy": "rate_limited",
+      "min_delay_sec": 60.0,
+      "max_per_run": 3,
+      "skip_robots": false,
+      "reason": "Trips 429/robot check after ~3 loads; stop on first 429."
+    },
+    "findagrave.com": {
+      "policy": "rate_limited",
+      "min_delay_sec": 2.5,
+      "max_per_run": 30,
+      "skip_robots": false,
+      "reason": "Use locationId and valid fuzz (1,3,5,10,25); sequential pace."
+    },
+    "www.findagrave.com": {
+      "policy": "rate_limited",
+      "min_delay_sec": 2.5,
+      "max_per_run": 30,
+      "skip_robots": false,
+      "reason": "Use locationId and valid fuzz (1,3,5,10,25); sequential pace."
+    }
+  }
+}

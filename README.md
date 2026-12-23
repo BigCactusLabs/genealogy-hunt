@@ -1,0 +1,108 @@
+# genealogy-hunt
+
+Backward-first family-history research skill and `gen` CLI for terminal coding agents (Claude Code, Codex, and Google Antigravity).
+
+Designed to be paired with the companion starter prompt at [bigcactuslabs.xyz/prompts/family-history/](https://bigcactuslabs.xyz/prompts/family-history/).
+
+## What it does
+
+- **Single Git-tracked source of truth (`data/`):** canonical JSON records (`people/`, `families/`, `sources/`) plus append-only JSONL ledgers (`claims.jsonl`, `decisions.jsonl`, `searches.jsonl`, `associates.jsonl`).
+- **Separated Claim, Decision, and Conclusion:** workers never mutate `data/` directly; each emits a Finding Packet JSON validated with `gen validate` and applied through `gen apply`.
+- **Two-axis evidence grading:** tracks `source_class` (`original|derivative|authored|unknown`), `info_class` (`primary|secondary|indeterminate`), and `read_method` (`image|ocr|text|index|database|oral|unknown`).
+- **Living-person and SSN firewall:** enforces a 110-year living threshold without a death/burial record, strips SSNs at fetch and OCR boundaries, and supports `--clean` builds and exports that physically omit living-person records and private media.
+- **Tool-enforced archive access (`gen fetch`, `gen scan`, `gen policy`):** enforces `references/blocked-hosts.json`, `robots.txt`, per-host rate locks, per-run request budgets, and Archive.org census/Soundex leaf fetching, cropping, montages, and contrast-stretched strips.
+- **Local OCR/HTR guardrails (`gen ocr`):** requires `--hand print|script`, refuses directories and multi-page files in VLM mode, batches explicit crops (`--max-batch 20`), and keeps OCR misses reopenable as `outcome: "ocr_only"`.
+- **Deterministic outputs (`gen rebuild`):** runs `gen audit --check`, builds an interactive standalone `tree.html`, generates `genealogy.md`, `associates.md`, and `human-handoff.md`, updates `.gen/index.sqlite`, and exports GEDCOM 7.0 (`tree-ged7.ged`), GEDCOM 5.5.1 (`tree-551.ged`), and optional GEDZip (`--with-gdz`).
+- **Zero-ETL SQL (`gen query`):** queries `people`, `families`, `sources`, `claims`, `decisions`, `searches`, and `associates` via DuckDB (with SQLite fallback).
+
+## Quick install
+
+Clone the toolkit once into `~/.local/share/genealogy-hunt`, link `gen` onto your `PATH`, and symlink the skill only into your dedicated genealogy project folder (so non-genealogy agent sessions do not load it):
+
+```sh
+git clone https://github.com/BigCactusLabs/genealogy-hunt ~/.local/share/genealogy-hunt
+mkdir -p ~/.local/bin .claude/skills .agents/skills
+ln -sf ~/.local/share/genealogy-hunt/scripts/gen.py ~/.local/bin/gen
+ln -s ~/.local/share/genealogy-hunt .claude/skills/genealogy-hunt
+ln -s ~/.local/share/genealogy-hunt .agents/skills/genealogy-hunt
+```
+
+Make sure `~/.local/bin` is on your `PATH`, then verify your setup from inside your empty project folder:
+
+```sh
+gen doctor --root .
+```
+
+To start a session with a coding agent, copy the prompt from [bigcactuslabs.xyz/prompts/family-history/](https://bigcactuslabs.xyz/prompts/family-history/) (or hand your agent `https://bigcactuslabs.xyz/prompts/family-history.md`).
+
+## Requirements
+
+- **Required:** Python 3.10+ (the core CLI, canonical store, audit, site builder, and GEDCOM exporter use only the Python standard library).
+- **Optional:**
+  - `Pillow` — enables `gen scan crop`, `montage`, `strips`, `--enhance`, and `info`.
+  - `duckdb` — faster zero-ETL SQL in `gen query` (falls back to built-in SQLite automatically).
+  - `local-ocr` — separate, optional Apple Silicon CLI (not bundled in this repo) wrapped by `gen ocr` for local Vision/MLX OCR and historical handwriting models (`kurrent`, `heritage`, `chandra`). Every other `gen` command works without it.
+  - `node` + `playwright-core` — optional browser smoke checks during test runs.
+
+## CLI reference
+
+```text
+Inspection & querying
+  gen status   [--root <dir>] [--project <slug>] [--json]
+  gen show     <ID...> [--root <dir>] [--json]
+  gen find     <pattern> [--root <dir>] [--type ...] [--limit 30] [--json]
+  gen query    "<SQL>" [--root <dir>] [--engine auto|duckdb|sqlite] [--format json|table|csv]
+  gen doctor   [--root <dir>] [--json]
+
+Project lifecycle & packet ingestion
+  gen init     --root <dir> [--project <slug>] --title <title> --proband <name> [--submitter <name>] [--force]
+  gen validate <packet.json...> [--root <dir>] [--force] [--json]
+  gen apply    <packet.json...> [--root <dir>] [--dry-run] [--force] [--rebuild]
+  gen rebuild  [--root <dir>] [--clean] [--omit-living] [--out <dir>] [--no-export] [--with-gdz] [--json]
+  gen audit    [--root <dir>] [--check] [--json]
+  gen build    [--root <dir>] [--clean] [--out <dir>]
+  gen export   [--root <dir>] [--format ged|ged7|ged551|gdz|all] [--clean] [--omit-living] [--out <dir>]
+
+Archive fetching, microfilm imaging & OCR
+  gen policy   <host-or-url...> [--json]
+  gen fetch    <url> --project <slug> --run-id <id> [--max-requests N] [--max-host-requests H]
+  gen scan     reels|reel-meta|fetch-leaves|crop|montage|strips|info|soundex|dm-soundex
+  gen ocr      --hand print|script [-m fast|text|glm|kurrent|heritage|chandra] (--region ... | --pre-cropped)
+  gen runs     [--project <slug>] [--run-id <id>] [--limit 20] [--json]
+  gen cache    [status|clean] [--project <slug>] [--derived] [--older-than-days N] [--dry-run] [--json]
+```
+
+## Repository layout
+
+```text
+genealogy-hunt/
+├── SKILL.md                      # Agent skill instructions and worker brief template
+├── references/
+│   ├── schema.md                 # Canonical JSON/JSONL schema and Finding Packet contract
+│   ├── archives.md               # Open archive APIs, quirks, and regional access notes
+│   ├── blocked-hosts.json        # Machine-enforced host policies and rate limits
+│   └── local-ocr.md              # Print vs. script local OCR/HTR model matrix
+└── scripts/
+    ├── gen.py                    # Unified CLI entrypoint (`gen`)
+    ├── schema.py                 # Entity validation, privacy firewall, SSN scanning
+    ├── store.py                  # Canonical JSON/JSONL store and SQLite/DuckDB views
+    ├── apply.py                  # Single-writer Finding Packet ingestion and ID minting
+    ├── audit.py                  # Structural, chronology, census-gap, and search audits
+    ├── build_site.py             # Standalone interactive tree.html and Markdown views
+    ├── export_gedcom.py          # GEDCOM 7.0.18, GEDCOM 5.5.1, and GEDZip (.gdz) exporter
+    ├── archive_fetch.py          # Rate-limited, robots-aware archive fetcher
+    ├── census_scan.py            # Archive.org reel search, leaf fetch, crop/montage/strips, Soundex
+    ├── ocr_guard.py              # Guardrailed print/script OCR wrapper with bounded VLM batching
+    ├── cli_ops.py                # Status, show, find, runs, policy, and cache operations
+    └── tests/                    # Unit test suite
+```
+
+## Running tests
+
+```sh
+python3 -m unittest discover -s scripts/tests -v
+```
+
+## License
+
+[MIT](LICENSE)
