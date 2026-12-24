@@ -21,7 +21,9 @@ if str(SCRIPTS_DIR) not in sys.path:
 import archive_fetch
 import census_scan
 import cli_ops
+import gen
 import store as store_mod
+import wave_ops
 
 
 def _write_json(path: Path, data: dict) -> Path:
@@ -451,6 +453,98 @@ class CliV2Tests(unittest.TestCase):
         rc2, rep2 = cli_ops.validate_packets(self.root, [pkt_clean])
         self.assertEqual(rc2, 0)
         self.assertFalse(any("atomic" in w for w in rep2["results"][0]["warnings"]))
+
+    def test_orient_packets_and_scaffold_cli(self) -> None:
+        from unittest import mock
+
+        # 1. gen orient --json
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gen.main(["orient", "--root", str(self.root), "--json"])
+        self.assertEqual(rc, 0)
+        orient = json.loads(buf.getvalue())
+        self.assertEqual(orient["project"], "demo-tree")
+        self.assertIn("tentative_links", orient)
+        self.assertIn("actionable_incomplete", orient)
+
+        # 2. gen packets --json
+        pkt = Path(self.tmp.name) / "w1-sample.packet.json"
+        pkt.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "worker_id": "w1-sample",
+                "created_at": "2026-12-24T12:00:00Z",
+                "new_sources": [
+                    {
+                        "temp_id": "$s1",
+                        "title": "1900 Sample Census",
+                        "source_class": "original",
+                        "info_class": "primary",
+                        "read_method": "image",
+                        "mentions_living": False,
+                        "files": [],
+                    }
+                ],
+                "new_people": [],
+                "new_families": [],
+                "person_updates": [],
+                "claims": [],
+                "decisions": [],
+                "searches": [],
+                "associates": [],
+                "merges": [],
+            }),
+            encoding="utf-8",
+        )
+        buf_p = io.StringIO()
+        with redirect_stdout(buf_p):
+            rc_p = gen.main(["packets", str(pkt), "--root", str(self.root), "--json"])
+        self.assertEqual(rc_p, 0)
+        pkts_out = json.loads(buf_p.getvalue())
+        self.assertEqual(len(pkts_out), 1)
+        self.assertEqual(pkts_out[0]["validation"], "VALID")
+        self.assertEqual(pkts_out[0]["counts"]["sources"], 1)
+
+        # 3. gen scaffold (valid pinned model + reject alias)
+        scratch = Path(self.tmp.name) / "orch"
+        fake_cache = Path(self.tmp.name) / "fake_cache"
+        spec_path = Path(self.tmp.name) / "wave.spec.json"
+        spec_path.write_text(
+            json.dumps({
+                "scratchpad": str(scratch),
+                "thread": "test-proj--wave1",
+                "legs": [
+                    {
+                        "task": "w1-leg",
+                        "run_id": "w1-run",
+                        "model": "claude-sonnet-5-6",
+                        "effort": "high",
+                        "allowed_domains": ["archive.org", "*.archive.org"],
+                        "goal": "Find 1900 census household.",
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+        with mock.patch.object(wave_ops, "CACHE_ROOT", fake_cache):
+            buf_s = io.StringIO()
+            with redirect_stdout(buf_s):
+                rc_s = gen.main(["scaffold", str(spec_path), "--root", str(self.root), "--json"])
+            self.assertEqual(rc_s, 0)
+            scaf = json.loads(buf_s.getvalue())
+            self.assertEqual(scaf["project"], "demo-tree")
+            run_doc = json.loads(Path(scaf["run_paths"][0]).read_text(encoding="utf-8"))
+            self.assertFalse(run_doc["require_worktree"])
+            self.assertEqual(run_doc["model"], "claude-sonnet-5-6")
+            self.assertEqual(run_doc["additional_dirs"], [str(self.root.resolve())])
+
+            bad_spec = Path(self.tmp.name) / "bad.spec.json"
+            bad_spec.write_text(
+                spec_path.read_text(encoding="utf-8").replace("claude-sonnet-5-6", "sonnet"),
+                encoding="utf-8",
+            )
+            rc_bad = gen.main(["scaffold", str(bad_spec), "--root", str(self.root), "--overwrite"])
+            self.assertEqual(rc_bad, 2)
 
 
 if __name__ == "__main__":

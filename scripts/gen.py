@@ -3,6 +3,9 @@
 
 Core inspection & workflow subcommands:
     gen status   [--root <dir>] [--project <slug>] [--json]
+    gen orient   [--root <dir>] [--project <slug>] [--max-gen N] [--json]
+    gen packets  [packet.json...] [--latest N] [--root <dir>] [--no-validate] [--json]
+    gen scaffold <spec.json | -> [--root <dir>] [--overwrite] [--json]
     gen show     <ID...> [--root <dir>] [--json]
     gen find     <pattern> [--root <dir>] [--type ...] [--limit 30] [--json]
     gen query    "<SQL>" [--root <dir>] [--engine auto|duckdb|sqlite] [--format json|table|csv]
@@ -42,6 +45,7 @@ import audit as audit_mod
 import cli_ops
 import export_gedcom as export_mod
 import store as store_mod
+import wave_ops
 
 
 _PASSTHROUGH_SCRIPTS = {
@@ -173,6 +177,64 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(info, indent=2, ensure_ascii=False))
     else:
         print(cli_ops.format_status_text(info))
+    return 0
+
+
+def _cmd_orient(args: argparse.Namespace) -> int:
+    try:
+        data = wave_ops.build_orient_data(args.root, max_gen=args.max_gen, project=args.project)
+    except Exception as exc:
+        print(f"orient failed: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+    else:
+        print(wave_ops.format_orient(data))
+    return 0
+
+
+def _cmd_packets(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    files = wave_ops.resolve_packet_paths(root, args.packets, latest=args.latest, project=args.project)
+    if not files:
+        print("No packet files matched. Pass packet paths or --latest N.", file=sys.stderr)
+        return 1
+    results = []
+    for f in files:
+        if not f.is_file():
+            print(f"error: packet not found: {f}", file=sys.stderr)
+            continue
+        results.append(wave_ops.summarize_packet_file(f, root, run_validate=not args.no_validate))
+    if args.json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+    else:
+        for info in results:
+            print(wave_ops.format_packet_summary(info))
+            print()
+    return 0
+
+
+def _cmd_scaffold(args: argparse.Namespace) -> int:
+    raw = sys.stdin.read() if args.spec == "-" else Path(args.spec).read_text(encoding="utf-8")
+    try:
+        spec = json.loads(raw)
+        res = wave_ops.scaffold_wave(
+            spec,
+            args.root,
+            overwrite=args.overwrite,
+            project_override=args.project,
+        )
+    except (ValueError, FileExistsError, KeyError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Scaffolded {len(res['run_paths'])} legs for {res['project']} in {res['scratchpad']}")
+        print("\nManifest batch JSON:")
+        print(json.dumps(res["manifest_batch"]))
+        print("\nDispatch wave command:")
+        print(res["dispatch_command"])
     return 0
 
 
@@ -468,6 +530,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--project", default=None, help="Override project slug for cache/run lookup")
     p_status.add_argument("--json", action="store_true", help="Emit JSON output")
     p_status.set_defaults(func=_cmd_status)
+
+    p_orient = sub.add_parser("orient", help="Compact (~2-3 KB) wave-planning summary (cooldowns, tentative links, gaps, open cursors)")
+    p_orient.add_argument("--root", type=Path, default=Path.cwd(), help="Project root directory")
+    p_orient.add_argument("--project", default=None, help="Override project slug")
+    p_orient.add_argument("--max-gen", type=int, default=7, help="Highest ancestor generation to list gaps for (default: 7)")
+    p_orient.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_orient.set_defaults(func=_cmd_orient)
+
+    p_pkts = sub.add_parser("packets", help="Compact (~1-2 KB/packet) Lead triage summary of worker Finding Packets and crop paths")
+    p_pkts.add_argument("packets", nargs="*", help="Packet file paths or globs")
+    p_pkts.add_argument("--latest", type=int, default=0, help="Summarize the N newest packets in ~/.cache/genealogy/<project>/packets/")
+    p_pkts.add_argument("--root", type=Path, default=Path.cwd(), help="Project root directory")
+    p_pkts.add_argument("--project", default=None, help="Override project slug for --latest")
+    p_pkts.add_argument("--no-validate", action="store_true", help="Skip dry-run validation")
+    p_pkts.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_pkts.set_defaults(func=_cmd_packets)
+
+    p_scaf = sub.add_parser("scaffold", help="Generate Seatbelt .run.json + standing-clause briefs + manifest batch from a wave spec JSON")
+    p_scaf.add_argument("spec", help="Path to wave spec JSON file (or '-' for stdin)")
+    p_scaf.add_argument("--root", type=Path, default=Path.cwd(), help="Project root directory")
+    p_scaf.add_argument("--project", default=None, help="Override project slug")
+    p_scaf.add_argument("--overwrite", action="store_true", help="Overwrite existing brief/run.json files")
+    p_scaf.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_scaf.set_defaults(func=_cmd_scaffold)
 
     p_show = sub.add_parser("show", help="Display formatted dossier/record for IDs (P-, F-, S-, Q-, D-, C-, A-)")
     p_show.add_argument("ids", nargs="+", help="Entity IDs or legacy Ahnentafel shorthand (e.g. P-0008, Q-0014, A-8)")

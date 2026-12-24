@@ -55,6 +55,9 @@ To start a session with a coding agent, copy the prompt from [bigcactuslabs.xyz/
 ```text
 Inspection & querying
   gen status   [--root <dir>] [--project <slug>] [--json]
+  gen orient   [--root <dir>] [--project <slug>] [--max-gen N] [--json]
+  gen packets  [packet.json...] [--latest N] [--root <dir>] [--no-validate] [--json]
+  gen scaffold <spec.json | -> [--root <dir>] [--overwrite] [--json]
   gen show     <ID...> [--root <dir>] [--json]
   gen find     <pattern> [--root <dir>] [--type ...] [--limit 30] [--json]
   gen query    "<SQL>" [--root <dir>] [--engine auto|duckdb|sqlite] [--format json|table|csv]
@@ -106,6 +109,7 @@ genealogy-hunt/
     ├── census_scan.py            # Archive.org reel search, leaf fetch, crop/montage/strips, Soundex
     ├── ocr_guard.py              # Guardrailed print/script OCR wrapper with bounded VLM batching
     ├── cli_ops.py                # Status, show, find, runs, policy, and cache operations
+    ├── wave_ops.py               # Low-context wave orientation, packet triage, and scaffolding
     └── tests/                    # Unit test suite
 ```
 
