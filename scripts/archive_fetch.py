@@ -16,10 +16,12 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import http.client
 import json
 import mimetypes
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -38,6 +40,9 @@ COOLDOWN_HARD_BLOCK_SEC = 86400
 DEFAULT_MAX_REQUESTS = 50
 DEFAULT_MIN_DELAY_SEC = 2.0
 MAX_REDIRECTS = 5
+TRANSIENT_RETRY_STATUSES = frozenset({500, 502, 520})
+TRANSIENT_RETRY_DELAY_SEC = 2.0
+ARCHIVE_MEDIA_SHARD_RE = re.compile(r"^(?:ia\d+|dn\d+)\.[a-z0-9-]+\.archive\.org$")
 OUR_UA_TOKEN = "genealogy-hunt"
 ROBOTS_UAS = (OUR_UA_TOKEN, "ClaudeBot", "Claude-Web", "anthropic-ai", "GPTBot", "*")
 USER_AGENT = "genealogy-hunt/1.0 (local-research-harness; respectful-rate-limit)"
@@ -227,8 +232,40 @@ def _parse_required_query_pair(raw: Any, host_key: str) -> tuple[str, str]:
     return key, value
 
 
-def load_blocked_hosts(path: Path | None = None) -> dict[str, Any]:
-    """Load and validate blocked-hosts.json; fail closed on any error."""
+def _validate_host_entries(hosts: dict[str, Any], source_path: Path) -> None:
+    for host_key, entry in hosts.items():
+        if not isinstance(host_key, str) or not host_key.strip():
+            raise ConfigError(f"Invalid host key in host policy file {source_path}: {host_key!r}")
+        if not isinstance(entry, dict):
+            raise ConfigError(f"Policy entry for {host_key!r} in {source_path} must be a JSON object")
+        policy = entry.get("policy")
+        if not isinstance(policy, str) or policy not in VALID_POLICIES:
+            raise ConfigError(
+                f"Unrecognized policy {policy!r} for host {host_key!r} in {source_path} "
+                f"(valid: {sorted(VALID_POLICIES)})"
+            )
+        if policy == "api_only":
+            _parse_required_query_pair(entry.get("allowed_query_substring"), host_key)
+        for pref_field in ("allowed_path_prefixes", "disallowed_path_prefixes"):
+            raw_prefs = entry.get(pref_field)
+            if raw_prefs is not None:
+                if (
+                    not isinstance(raw_prefs, list)
+                    or not raw_prefs
+                    or any(not isinstance(p, str) or not p.startswith("/") for p in raw_prefs)
+                ):
+                    raise ConfigError(
+                        f"Host {host_key!r} field {pref_field!r} in {source_path} must be a non-empty list of '/'-prefixed strings."
+                    )
+
+
+def load_blocked_hosts(
+    path: Path | None = None,
+    *,
+    overrides_path: Path | None = None,
+    cache_root: Path | None = None,
+) -> dict[str, Any]:
+    """Load and validate blocked-hosts.json plus optional user-local host-overrides.json; fail closed on any error."""
     target = Path(path) if path else DEFAULT_BLOCKED_HOSTS
     if not target.exists():
         raise ConfigError(f"Missing blocked-hosts policy file: {target}")
@@ -241,19 +278,113 @@ def load_blocked_hosts(path: Path | None = None) -> dict[str, Any]:
     hosts = data.get("hosts")
     if not isinstance(hosts, dict):
         raise ConfigError(f"blocked-hosts policy missing required 'hosts' object: {target}")
-    for host_key, entry in hosts.items():
-        if not isinstance(host_key, str) or not host_key.strip():
-            raise ConfigError(f"Invalid host key in blocked-hosts policy: {host_key!r}")
-        if not isinstance(entry, dict):
-            raise ConfigError(f"Policy entry for {host_key!r} must be a JSON object")
-        policy = entry.get("policy")
-        if not isinstance(policy, str) or policy not in VALID_POLICIES:
-            raise ConfigError(f"Unrecognized policy {policy!r} for host {host_key!r} (valid: {sorted(VALID_POLICIES)})")
-        if policy == "api_only":
-            _parse_required_query_pair(entry.get("allowed_query_substring"), host_key)
-    if not data:
-        raise StateCorruptError(f"Empty JSON object in state file {path}")
+    _validate_host_entries(hosts, target)
+
+    # Merge optional user-local host overrides when using default policy file or when explicitly passed.
+    ov_target: Path | None = Path(overrides_path) if overrides_path is not None else None
+    if ov_target is None and path is None:
+        croot = Path(cache_root) if cache_root else default_cache_root()
+        candidate = croot / "host-overrides.json"
+        if candidate.exists():
+            ov_target = candidate
+
+    if ov_target is not None and ov_target.exists():
+        try:
+            ov_data = json.loads(ov_target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ConfigError(f"Unreadable or invalid JSON in host overrides file {ov_target}: {exc}") from exc
+        if not isinstance(ov_data, dict):
+            raise ConfigError(f"Host overrides root must be a JSON object: {ov_target}")
+        ov_hosts = ov_data.get("hosts")
+        if not isinstance(ov_hosts, dict):
+            raise ConfigError(f"Host overrides file missing required 'hosts' object: {ov_target}")
+        _validate_host_entries(ov_hosts, ov_target)
+
+        merged_hosts: dict[str, Any] = {}
+        key_lookup: dict[str, str] = {}
+        for k, v in hosts.items():
+            merged_hosts[k] = v
+            key_lookup[k.lower().rstrip(".")] = k
+        for k, v in ov_hosts.items():
+            norm = k.lower().rstrip(".")
+            if norm in key_lookup and key_lookup[norm] != k:
+                merged_hosts.pop(key_lookup[norm], None)
+            merged_hosts[k] = v
+            key_lookup[norm] = k
+        data = dict(data)
+        data["hosts"] = merged_hosts
+        data["overrides_path"] = str(ov_target)
     return data
+
+
+def check_path_policy(path_str: str, host_cfg: dict[str, Any] | None) -> tuple[bool, str | None]:
+    """Check allowed_path_prefixes / disallowed_path_prefixes on a URL path."""
+    if not host_cfg:
+        return True, None
+    norm_path = path_str if path_str else "/"
+    disallowed = host_cfg.get("disallowed_path_prefixes")
+    if isinstance(disallowed, list):
+        for pref in disallowed:
+            if norm_path.startswith(pref):
+                return False, f"Path {norm_path!r} matches disallowed_path_prefixes ({pref!r})."
+    allowed = host_cfg.get("allowed_path_prefixes")
+    if isinstance(allowed, list):
+        if not any(norm_path.startswith(pref) for pref in allowed):
+            return False, f"Path {norm_path!r} is outside allowed_path_prefixes ({allowed})."
+    return True, None
+
+
+def _is_sandbox_proxy_error(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    return "tunnel connection failed: 403" in low or ("tunnel connection failed" in low and "403" in low)
+
+
+def _is_transient_network_error(exc: Exception) -> bool:
+    msg = str(exc)
+    if _is_sandbox_proxy_error(msg):
+        return False
+    if isinstance(
+        exc,
+        (
+            http.client.IncompleteRead,
+            http.client.RemoteDisconnected,
+            TimeoutError,
+            socket.timeout,
+            ConnectionResetError,
+            BrokenPipeError,
+        ),
+    ):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(
+            reason,
+            (
+                http.client.IncompleteRead,
+                http.client.RemoteDisconnected,
+                TimeoutError,
+                socket.timeout,
+                ConnectionResetError,
+                BrokenPipeError,
+            ),
+        ):
+            return True
+    low = msg.lower()
+    return any(
+        tok in low
+        for tok in (
+            "incompleteread",
+            "remotedisconnected",
+            "timed out",
+            "connection reset by peer",
+            "broken pipe",
+            "eof occurred in violation of protocol",
+        )
+    )
+
+
+def _is_item_scoped_media_shard(host: str, policy: str) -> bool:
+    return policy == "allow" and bool(ARCHIVE_MEDIA_SHARD_RE.fullmatch(host.lower().rstrip(".")))
 
 
 def match_host_policy(host: str, config: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
@@ -537,6 +668,45 @@ def _set_host_cooldown(host: str, duration_sec: float, reason: str, cache_root: 
         return _set_cooldown_locked(state_path, duration_sec, reason, now_fn)
 
 
+def clear_host_cooldown(
+    host: str,
+    *,
+    cache_root: Path | None = None,
+    now_fn: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Clear an active cooldown on a host while preserving last_request_ts atomically."""
+    norm_host = host.strip().lower().rstrip(".")
+    croot = Path(cache_root) if cache_root else default_cache_root()
+    lock_path, state_path = _host_lock_paths(norm_host, croot)
+    with _file_lock(lock_path):
+        if not state_path.exists():
+            return {"host": norm_host, "cleared": False, "reason": "no state file"}
+        try:
+            state = _read_json_state_strict(state_path)
+        except StateCorruptError:
+            state = {"last_request_ts": 0.0}
+        prev_until = float(state.get("cooldown_until_ts", 0.0) or 0.0)
+        prev_reason = state.get("cooldown_reason")
+        was_active = prev_until > now_fn()
+        state.pop("cooldown_until_ts", None)
+        state.pop("cooldown_reason", None)
+        if not state:
+            state["last_request_ts"] = 0.0
+        _atomic_write_json(state_path, state)
+        prev_iso = (
+            dt.datetime.fromtimestamp(prev_until, dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if prev_until > 0
+            else None
+        )
+        return {
+            "host": norm_host,
+            "cleared": was_active or (prev_until > 0),
+            "was_active": was_active,
+            "previous_until": prev_iso,
+            "previous_reason": prev_reason,
+        }
+
+
 def _check_and_increment_budget(
     run_id: str,
     host: str,
@@ -684,10 +854,11 @@ def _check_robots(
     transport: Callable[..., _HttpResponse],
     *,
     sequential_lock: bool,
+    config: dict[str, Any] | None = None,
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any] | None, float]:
-    """Fetch/cache origin-keyed robots.txt (7d TTL) and enforce disallow rules."""
+    """Fetch/cache origin-keyed robots.txt (7d TTL), following up to MAX_REDIRECTS, and enforce disallow rules."""
     robots_path = _robots_cache_path(scheme, host, port, cache_root)
     default_port = 443 if scheme == "https" else 80
     canon_netloc = host if port == default_port else f"{host}:{port}"
@@ -712,154 +883,245 @@ def _check_robots(
             text = cached_text
 
     if text is None:
-        # Charge run budget for outbound robots.txt request.
-        budget_err = _check_and_increment_budget(run_id, host, max_requests, host_max_per_run, cache_root)
-        if budget_err:
-            return {"url": url, "host": host, "policy": policy, **budget_err}, min_delay_sec
+        cur_robots_url = robots_url
+        cur_host = host
+        cur_policy = policy
+        cur_delay = min_delay_sec
+        cur_host_cap = host_max_per_run
+        cur_seq = sequential_lock
 
-        lock_path, state_path = _host_lock_paths(host, cache_root)
-        resp: _HttpResponse | None = None
-        exc_msg: str | None = None
-        try:
-            with _file_lock(lock_path):
-                gate_err = _gate_wait_locked(host, state_path, min_delay_sec, now_fn, sleep_fn)
-                if gate_err:
-                    return {**gate_err, "url": url, "host": host, "policy": policy}, min_delay_sec
-                if sequential_lock:
-                    try:
-                        resp = transport(robots_url, timeout=timeout)
-                    except Exception as exc:
-                        exc_msg = str(exc)
-                    finally:
-                        st_after = _read_json_state_strict(state_path)
-                        st_after["last_request_ts"] = now_fn()
-                        _atomic_write_json(state_path, st_after)
-                    if exc_msg is None and resp is not None:
-                        if resp.status == 429:
-                            until = _set_cooldown_locked(state_path, COOLDOWN_429_SEC, "robots_429", now_fn)
-                            return {
-                                "status": "blocked",
-                                "url": url,
-                                "host": host,
-                                "policy": policy,
-                                "reason": "robots.txt returned HTTP 429 rate limit.",
-                                "cooldown_until": until,
-                                "human_handoff": False,
-                                "exit_code": 3,
-                            }, min_delay_sec
-                        if resp.status == 403:
-                            until = _set_cooldown_locked(state_path, COOLDOWN_HARD_BLOCK_SEC, "robots_403", now_fn)
-                            return {
-                                "status": "blocked",
-                                "url": url,
-                                "host": host,
-                                "policy": policy,
-                                "reason": "robots.txt returned HTTP 403 forbidden.",
-                                "cooldown_until": until,
-                                "human_handoff": True,
-                                "exit_code": 3,
-                            }, min_delay_sec
-                        challenge = _detect_challenge(resp.body, resp.content_type) if 200 <= resp.status < 300 else None
-                        if challenge:
-                            until = _set_cooldown_locked(state_path, COOLDOWN_HARD_BLOCK_SEC, f"robots_{challenge}", now_fn)
-                            return {
-                                "status": "blocked",
-                                "url": url,
-                                "host": host,
-                                "policy": policy,
-                                "reason": f"robots.txt returned challenge page ({challenge}).",
-                                "cooldown_until": until,
-                                "human_handoff": True,
-                                "exit_code": 3,
-                            }, min_delay_sec
-        except StateCorruptError as exc:
-            return {
-                "status": "blocked",
-                "url": url,
-                "host": host,
-                "policy": "state_error",
-                "reason": str(exc),
-                "human_handoff": False,
-                "exit_code": 3,
-            }, min_delay_sec
+        for hop in range(MAX_REDIRECTS + 1):
+            # Charge run budget for each outbound robots.txt request.
+            budget_err = _check_and_increment_budget(run_id, cur_host, max_requests, cur_host_cap, cache_root)
+            if budget_err:
+                return {"url": url, "host": cur_host, "policy": cur_policy, **budget_err}, min_delay_sec
 
-        if not sequential_lock:
+            lock_path, state_path = _host_lock_paths(cur_host, cache_root)
+            resp: _HttpResponse | None = None
+            exc_msg: str | None = None
             try:
-                resp = transport(robots_url, timeout=timeout)
-            except Exception as exc:
-                exc_msg = str(exc)
-
-        if exc_msg is not None or resp is None:
-            return {
-                "status": "error",
-                "url": url,
-                "host": host,
-                "policy": policy,
-                "reason": f"Failed to fetch robots.txt: {exc_msg}",
-                "human_handoff": False,
-                "exit_code": 1,
-            }, min_delay_sec
-
-        if resp.status in (404, 410):
-            text = f"# HTTP {resp.status} - no robots.txt\n"
-            _atomic_write_bytes(robots_path, text.encode("utf-8"))
-        elif resp.status == 429:
-            until = _set_host_cooldown(host, COOLDOWN_429_SEC, "robots_429", cache_root, now_fn=now_fn)
-            return {
-                "status": "blocked",
-                "url": url,
-                "host": host,
-                "policy": policy,
-                "reason": "robots.txt returned HTTP 429 rate limit.",
-                "cooldown_until": until,
-                "human_handoff": False,
-                "exit_code": 3,
-            }, min_delay_sec
-        elif resp.status == 403:
-            until = _set_host_cooldown(host, COOLDOWN_HARD_BLOCK_SEC, "robots_403", cache_root, now_fn=now_fn)
-            return {
-                "status": "blocked",
-                "url": url,
-                "host": host,
-                "policy": policy,
-                "reason": "robots.txt returned HTTP 403 forbidden.",
-                "cooldown_until": until,
-                "human_handoff": True,
-                "exit_code": 3,
-            }, min_delay_sec
-        elif 200 <= resp.status < 300:
-            challenge = _detect_challenge(resp.body, resp.content_type)
-            if challenge:
-                until = _set_host_cooldown(host, COOLDOWN_HARD_BLOCK_SEC, f"robots_{challenge}", cache_root, now_fn=now_fn)
+                with _file_lock(lock_path):
+                    gate_err = _gate_wait_locked(cur_host, state_path, cur_delay, now_fn, sleep_fn)
+                    if gate_err:
+                        return {**gate_err, "url": url, "host": cur_host, "policy": cur_policy}, min_delay_sec
+                    if cur_seq:
+                        try:
+                            resp = transport(cur_robots_url, timeout=timeout)
+                        except Exception as exc:
+                            exc_msg = str(exc)
+                        finally:
+                            st_after = _read_json_state_strict(state_path)
+                            st_after["last_request_ts"] = now_fn()
+                            _atomic_write_json(state_path, st_after)
+                        if exc_msg is None and resp is not None and resp.status not in (301, 302, 303, 307, 308):
+                            if resp.status == 429:
+                                until = _set_cooldown_locked(state_path, COOLDOWN_429_SEC, "robots_429", now_fn)
+                                return {
+                                    "status": "blocked",
+                                    "url": url,
+                                    "host": cur_host,
+                                    "policy": cur_policy,
+                                    "reason": "robots.txt returned HTTP 429 rate limit.",
+                                    "cooldown_until": until,
+                                    "human_handoff": False,
+                                    "exit_code": 3,
+                                }, min_delay_sec
+                            if resp.status == 403:
+                                until = _set_cooldown_locked(state_path, COOLDOWN_HARD_BLOCK_SEC, "robots_403", now_fn)
+                                return {
+                                    "status": "blocked",
+                                    "url": url,
+                                    "host": cur_host,
+                                    "policy": cur_policy,
+                                    "reason": "robots.txt returned HTTP 403 forbidden.",
+                                    "cooldown_until": until,
+                                    "human_handoff": True,
+                                    "exit_code": 3,
+                                }, min_delay_sec
+                            challenge = _detect_challenge(resp.body, resp.content_type) if 200 <= resp.status < 300 else None
+                            if challenge:
+                                until = _set_cooldown_locked(state_path, COOLDOWN_HARD_BLOCK_SEC, f"robots_{challenge}", now_fn)
+                                return {
+                                    "status": "blocked",
+                                    "url": url,
+                                    "host": cur_host,
+                                    "policy": cur_policy,
+                                    "reason": f"robots.txt returned challenge page ({challenge}).",
+                                    "cooldown_until": until,
+                                    "human_handoff": True,
+                                    "exit_code": 3,
+                                }, min_delay_sec
+            except StateCorruptError as exc:
                 return {
                     "status": "blocked",
                     "url": url,
-                    "host": host,
-                    "policy": policy,
-                    "reason": f"robots.txt returned challenge page ({challenge}).",
+                    "host": cur_host,
+                    "policy": "state_error",
+                    "reason": str(exc),
+                    "human_handoff": False,
+                    "exit_code": 3,
+                }, min_delay_sec
+
+            if not cur_seq:
+                try:
+                    resp = transport(cur_robots_url, timeout=timeout)
+                except Exception as exc:
+                    exc_msg = str(exc)
+
+            if exc_msg is not None or resp is None:
+                if exc_msg and _is_sandbox_proxy_error(exc_msg):
+                    return {
+                        "status": "blocked",
+                        "url": url,
+                        "host": cur_host,
+                        "policy": "sandbox_domain_blocked",
+                        "reason": (
+                            f"Sandbox network proxy blocked host {cur_host} while checking robots.txt ({exc_msg}). "
+                            f"Add '{cur_host}' to allowed_domains in the wave spec."
+                        ),
+                        "human_handoff": False,
+                        "exit_code": 3,
+                    }, min_delay_sec
+                return {
+                    "status": "error",
+                    "url": url,
+                    "host": cur_host,
+                    "policy": cur_policy,
+                    "reason": f"Failed to fetch robots.txt: {exc_msg}",
+                    "human_handoff": False,
+                    "exit_code": 1,
+                }, min_delay_sec
+
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location")
+                if not location:
+                    return {
+                        "status": "error",
+                        "url": url,
+                        "host": cur_host,
+                        "policy": cur_policy,
+                        "reason": f"robots.txt returned HTTP {resp.status} without Location header.",
+                        "human_handoff": False,
+                        "exit_code": 1,
+                    }, min_delay_sec
+                if hop == MAX_REDIRECTS:
+                    return {
+                        "status": "error",
+                        "url": url,
+                        "host": cur_host,
+                        "policy": cur_policy,
+                        "reason": f"robots.txt exceeded maximum redirects ({MAX_REDIRECTS}).",
+                        "human_handoff": False,
+                        "exit_code": 1,
+                    }, min_delay_sec
+                next_raw = urllib.parse.urljoin(cur_robots_url, location)
+                try:
+                    next_url, _, next_host, _, _ = canonicalize_url(next_raw)
+                except ValueError as exc:
+                    return {
+                        "status": "blocked",
+                        "url": url,
+                        "host": cur_host,
+                        "policy": "invalid_url",
+                        "reason": f"robots.txt redirected to invalid URL authority: {exc}",
+                        "human_handoff": False,
+                        "exit_code": 3,
+                    }, min_delay_sec
+                if config is not None:
+                    _, next_cfg = match_host_policy(next_host, config)
+                    next_pol = next_cfg.get("policy", "allow") if next_cfg else "unknown"
+                    if next_pol in ("by_hand_only", "human_browser_only"):
+                        return {
+                            "status": "blocked",
+                            "url": url,
+                            "host": next_host,
+                            "policy": next_pol,
+                            "reason": f"robots.txt redirected to restricted host {next_host} ({next_pol}).",
+                            "human_handoff": True,
+                            "exit_code": 3,
+                        }, min_delay_sec
+                    default_delay = float(config.get("default_min_delay_sec", DEFAULT_MIN_DELAY_SEC))
+                    cur_delay = float(next_cfg.get("min_delay_sec", default_delay)) if next_cfg else default_delay
+                    cur_host_cap = int(next_cfg["max_per_run"]) if (next_cfg and next_cfg.get("max_per_run") is not None) else None
+                    cur_seq = (next_pol == "rate_limited") or bool(next_cfg and next_cfg.get("sequential"))
+                    cur_policy = next_pol
+                cur_robots_url = next_url
+                cur_host = next_host
+                continue
+
+            if resp.status in (404, 410):
+                text = f"# HTTP {resp.status} - no robots.txt\n"
+                _atomic_write_bytes(robots_path, text.encode("utf-8"))
+                break
+            elif resp.status == 429:
+                until = _set_host_cooldown(cur_host, COOLDOWN_429_SEC, "robots_429", cache_root, now_fn=now_fn)
+                return {
+                    "status": "blocked",
+                    "url": url,
+                    "host": cur_host,
+                    "policy": cur_policy,
+                    "reason": "robots.txt returned HTTP 429 rate limit.",
+                    "cooldown_until": until,
+                    "human_handoff": False,
+                    "exit_code": 3,
+                }, min_delay_sec
+            elif resp.status == 403:
+                until = _set_host_cooldown(cur_host, COOLDOWN_HARD_BLOCK_SEC, "robots_403", cache_root, now_fn=now_fn)
+                return {
+                    "status": "blocked",
+                    "url": url,
+                    "host": cur_host,
+                    "policy": cur_policy,
+                    "reason": "robots.txt returned HTTP 403 forbidden.",
                     "cooldown_until": until,
                     "human_handoff": True,
                     "exit_code": 3,
                 }, min_delay_sec
-            if _is_html_response(resp.content_type, resp.body):
+            elif 200 <= resp.status < 300:
+                challenge = _detect_challenge(resp.body, resp.content_type)
+                if challenge:
+                    until = _set_host_cooldown(cur_host, COOLDOWN_HARD_BLOCK_SEC, f"robots_{challenge}", cache_root, now_fn=now_fn)
+                    return {
+                        "status": "blocked",
+                        "url": url,
+                        "host": cur_host,
+                        "policy": cur_policy,
+                        "reason": f"robots.txt returned challenge page ({challenge}).",
+                        "cooldown_until": until,
+                        "human_handoff": True,
+                        "exit_code": 3,
+                    }, min_delay_sec
+                if _is_html_response(resp.content_type, resp.body):
+                    return {
+                        "status": "blocked",
+                        "url": url,
+                        "host": cur_host,
+                        "policy": "robots_invalid",
+                        "reason": f"{cur_robots_url} returned HTML instead of plain-text robots.txt directives.",
+                        "human_handoff": True,
+                        "exit_code": 3,
+                    }, min_delay_sec
+                text = resp.body.decode("utf-8", errors="replace")
+                _atomic_write_bytes(robots_path, text.encode("utf-8"))
+                break
+            else:
                 return {
-                    "status": "blocked",
+                    "status": "error",
                     "url": url,
-                    "host": host,
-                    "policy": "robots_invalid",
-                    "reason": f"{robots_url} returned HTML instead of plain-text robots.txt directives.",
-                    "human_handoff": True,
-                    "exit_code": 3,
+                    "host": cur_host,
+                    "policy": cur_policy,
+                    "reason": f"robots.txt returned unexpected HTTP {resp.status}.",
+                    "human_handoff": False,
+                    "exit_code": 1,
                 }, min_delay_sec
-            text = resp.body.decode("utf-8", errors="replace")
-            _atomic_write_bytes(robots_path, text.encode("utf-8"))
-        else:
+
+        if text is None:
             return {
                 "status": "error",
                 "url": url,
                 "host": host,
                 "policy": policy,
-                "reason": f"robots.txt returned unexpected HTTP {resp.status}.",
+                "reason": "robots.txt redirect loop exhausted.",
                 "human_handoff": False,
                 "exit_code": 1,
             }, min_delay_sec
@@ -930,20 +1192,6 @@ def _classify_response_error(
             "human_handoff": False,
             "exit_code": 3,
         }
-    if resp.status == 403:
-        until = cooldown_fn(COOLDOWN_HARD_BLOCK_SEC, "http_403")
-        return {
-            "status": "blocked",
-            "url": current_url,
-            "host": host,
-            "policy": policy,
-            "http_status": 403,
-            "content_type": resp.content_type,
-            "reason": "HTTP 403 forbidden/blocked; host paused for 24h.",
-            "cooldown_until": until,
-            "human_handoff": True,
-            "exit_code": 3,
-        }
     challenge = _detect_challenge(resp.body, resp.content_type)
     if challenge:
         until = cooldown_fn(COOLDOWN_HARD_BLOCK_SEC, challenge)
@@ -956,6 +1204,35 @@ def _classify_response_error(
             "content_type": resp.content_type,
             "challenge": challenge,
             "reason": f"Bot/challenge page detected ({challenge}); host paused for 24h.",
+            "cooldown_until": until,
+            "human_handoff": True,
+            "exit_code": 3,
+        }
+    if resp.status == 403:
+        if _is_item_scoped_media_shard(host, policy):
+            return {
+                "status": "blocked",
+                "url": current_url,
+                "host": host,
+                "policy": "item_forbidden",
+                "http_status": 403,
+                "content_type": resp.content_type,
+                "reason": (
+                    "HTTP 403 on Archive.org item storage shard (no shard-wide cooldown applied; "
+                    "item may be restricted or borrow-only)."
+                ),
+                "human_handoff": True,
+                "exit_code": 3,
+            }
+        until = cooldown_fn(COOLDOWN_HARD_BLOCK_SEC, "http_403")
+        return {
+            "status": "blocked",
+            "url": current_url,
+            "host": host,
+            "policy": policy,
+            "http_status": 403,
+            "content_type": resp.content_type,
+            "reason": "HTTP 403 forbidden/blocked; host paused for 24h.",
             "cooldown_until": until,
             "human_handoff": True,
             "exit_code": 3,
@@ -1068,9 +1345,9 @@ def fetch_url(
         result["fetch_log"] = _append_fetch_log(croot, project, entry)
         return result
 
-    # Fail closed if blocked-hosts.json is missing, corrupt, or has unknown policies.
+    # Fail closed if blocked-hosts.json (or host-overrides.json) is missing, corrupt, or has unknown policies.
     try:
-        config = load_blocked_hosts(blocked_hosts_path)
+        config = load_blocked_hosts(blocked_hosts_path, cache_root=croot)
     except ConfigError as exc:
         return _finish({
             "status": "blocked",
@@ -1145,6 +1422,19 @@ def fetch_url(
                     "human_handoff": False,
                     "exit_code": 3,
                 })
+
+        path_ok, path_reason = check_path_policy(parsed.path, host_cfg)
+        if not path_ok:
+            return _finish({
+                "status": "blocked",
+                "url": current_url,
+                "host": host,
+                "matched_host": matched_key,
+                "policy": "path_disallowed",
+                "reason": path_reason or f"Path {parsed.path!r} is disallowed by host policy for {host}.",
+                "human_handoff": False,
+                "exit_code": 3,
+            })
 
         # 2. Enforce deceased_only BEFORE any cache read or network call.
         if host_cfg and host_cfg.get("deceased_only"):
@@ -1250,6 +1540,7 @@ def fetch_url(
                 timeout,
                 send,
                 sequential_lock=sequential_lock,
+                config=config,
                 now_fn=now_fn,
                 sleep_fn=sleep_fn,
             )
@@ -1257,58 +1548,104 @@ def fetch_url(
                 return _finish(robots_err)
             min_delay = effective_delay
 
-        # 5. Per-run budget cap check (charges outbound request).
-        budget_err = _check_and_increment_budget(effective_run_id, host, max_requests, host_max_per_run, croot)
-        if budget_err:
-            return _finish({"url": current_url, "host": host, "policy": policy, **budget_err})
-
-        # 6. Cross-worker OS-level rate gate (+ full-request sequential lock for rate_limited hosts).
+        # 5-6. Per-run budget cap + OS-level rate gate + single automatic retry on transient errors.
         lock_path, state_path = _host_lock_paths(host, croot)
         req_headers = {"Accept": "image/*,*/*;q=0.8"} if need_image else None
         resp: _HttpResponse | None = None
         classified_err: dict[str, Any] | None = None
         net_err: str | None = None
+        net_exc: Exception | None = None
 
-        try:
-            with _file_lock(lock_path):
-                gate_err = _gate_wait_locked(host, state_path, min_delay, now_fn, sleep_fn)
-                if gate_err:
-                    return _finish({**gate_err, "url": current_url, "host": host, "policy": policy})
-                if sequential_lock:
-                    try:
-                        resp = send(current_url, timeout=timeout, headers=req_headers)
-                    except Exception as exc:
-                        net_err = str(exc)
-                    finally:
-                        st_after = _read_json_state_strict(state_path)
-                        st_after["last_request_ts"] = now_fn()
-                        _atomic_write_json(state_path, st_after)
-                    if net_err is None and resp is not None and resp.status not in (301, 302, 303, 307, 308):
-                        classified_err = _classify_response_error(
-                            resp,
-                            current_url=current_url,
-                            host=host,
-                            policy=policy,
-                            need_image=need_image,
-                            need_pdf=need_pdf,
-                            cooldown_fn=lambda dur, rsn: _set_cooldown_locked(state_path, dur, rsn, now_fn),
-                        )
-        except StateCorruptError as exc:
-            return _finish({
-                "status": "blocked",
-                "url": current_url,
-                "host": host,
-                "policy": "state_error",
-                "reason": str(exc),
-                "human_handoff": False,
-                "exit_code": 3,
-            })
+        for attempt in range(2):
+            budget_err = _check_and_increment_budget(effective_run_id, host, max_requests, host_max_per_run, croot)
+            if budget_err:
+                if attempt == 0:
+                    return _finish({"url": current_url, "host": host, "policy": policy, **budget_err})
+                # Out of budget on retry: keep the prior attempt's error result rather than masking it.
+                break
 
-        if not sequential_lock:
+            resp = None
+            classified_err = None
+            net_err = None
+            net_exc = None
+
             try:
-                resp = send(current_url, timeout=timeout, headers=req_headers)
-            except Exception as exc:
-                net_err = str(exc)
+                with _file_lock(lock_path):
+                    gate_err = _gate_wait_locked(host, state_path, min_delay, now_fn, sleep_fn)
+                    if gate_err:
+                        return _finish({**gate_err, "url": current_url, "host": host, "policy": policy})
+                    if sequential_lock:
+                        try:
+                            resp = send(current_url, timeout=timeout, headers=req_headers)
+                        except Exception as exc:
+                            net_exc = exc
+                            net_err = str(exc)
+                        finally:
+                            st_after = _read_json_state_strict(state_path)
+                            st_after["last_request_ts"] = now_fn()
+                            _atomic_write_json(state_path, st_after)
+                        if net_err is None and resp is not None and resp.status not in (301, 302, 303, 307, 308):
+                            is_transient_http = (
+                                attempt == 0
+                                and resp.status in TRANSIENT_RETRY_STATUSES
+                                and not _detect_challenge(resp.body, resp.content_type)
+                            )
+                            if not is_transient_http:
+                                classified_err = _classify_response_error(
+                                    resp,
+                                    current_url=current_url,
+                                    host=host,
+                                    policy=policy,
+                                    need_image=need_image,
+                                    need_pdf=need_pdf,
+                                    cooldown_fn=lambda dur, rsn: _set_cooldown_locked(state_path, dur, rsn, now_fn),
+                                )
+            except StateCorruptError as exc:
+                return _finish({
+                    "status": "blocked",
+                    "url": current_url,
+                    "host": host,
+                    "policy": "state_error",
+                    "reason": str(exc),
+                    "human_handoff": False,
+                    "exit_code": 3,
+                })
+
+            if not sequential_lock:
+                try:
+                    resp = send(current_url, timeout=timeout, headers=req_headers)
+                except Exception as exc:
+                    net_exc = exc
+                    net_err = str(exc)
+
+            if net_err is not None:
+                if _is_sandbox_proxy_error(net_err):
+                    return _finish({
+                        "status": "blocked",
+                        "url": current_url,
+                        "host": host,
+                        "policy": "sandbox_domain_blocked",
+                        "reason": (
+                            f"Sandbox network proxy blocked host {host} ({net_err}). "
+                            f"Add '{host}' to allowed_domains in the wave spec."
+                        ),
+                        "human_handoff": False,
+                        "exit_code": 3,
+                    })
+                if attempt == 0 and net_exc is not None and _is_transient_network_error(net_exc):
+                    sleep_fn(max(min_delay, TRANSIENT_RETRY_DELAY_SEC))
+                    continue
+                break
+
+            if (
+                attempt == 0
+                and resp is not None
+                and resp.status in TRANSIENT_RETRY_STATUSES
+                and not _detect_challenge(resp.body, resp.content_type)
+            ):
+                sleep_fn(max(min_delay, TRANSIENT_RETRY_DELAY_SEC))
+                continue
+            break
 
         if net_err is not None or resp is None:
             return _finish({
@@ -1352,8 +1689,8 @@ def fetch_url(
             current_url = urllib.parse.urljoin(current_url, location)
             continue
 
-        # 7. Response classification for non-sequential hosts.
-        if not sequential_lock:
+        # 7. Response classification for non-sequential hosts (or sequential retry fallback).
+        if classified_err is None:
             try:
                 classified_err = _classify_response_error(
                     resp,
@@ -1450,7 +1787,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--expect-image", action="store_true", help="Require valid image magic bytes")
     p.add_argument("--expect-pdf", action="store_true", help="Require valid PDF magic bytes")
     p.add_argument("--no-cache", action="store_true", help="Bypass cached raw-archive file and re-fetch")
-    p.add_argument("--out", default=None, help="Optional extra output path to copy fetched bytes")
+    p.add_argument("-o", "--out", default=None, help="Optional extra output path to copy fetched bytes")
     p.add_argument("--timeout", type=float, default=30.0, help="HTTP timeout in seconds")
     p.add_argument("--print-body", action="store_true", help="Include fetched text body (capped by --max-preview) in JSON output")
     p.add_argument("--max-preview", type=int, default=16000, help="Max characters when --print-body is set")

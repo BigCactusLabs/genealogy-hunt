@@ -824,6 +824,7 @@ def validate_source(source: Any, allow_temp: bool = False) -> list[str]:
     if not isinstance(source, dict):
         return ["source must be a JSON object"]
     sid = source.get("id")
+    label = sid or source.get("temp_id")
     if not allow_temp:
         if not isinstance(sid, str) or not SOURCE_ID_RE.match(sid):
             errs.append(f"source.id invalid: {sid!r}")
@@ -831,41 +832,67 @@ def validate_source(source: Any, allow_temp: bool = False) -> list[str]:
         errs.append(f"source.id invalid: {sid!r}")
 
     if not isinstance(source.get("title"), str) or not source["title"].strip():
-        errs.append(f"source {sid}: title must be a non-empty string")
+        errs.append(f"source {label}: title must be a non-empty string")
     if source.get("source_class") not in SOURCE_CLASSES:
-        errs.append(f"source {sid}: source_class invalid: {source.get('source_class')!r}")
+        errs.append(f"source {label}: source_class invalid: {source.get('source_class')!r}")
     if source.get("info_class") not in INFO_CLASSES:
-        errs.append(f"source {sid}: info_class invalid: {source.get('info_class')!r}")
+        errs.append(f"source {label}: info_class invalid: {source.get('info_class')!r}")
     if source.get("read_method") not in READ_METHODS:
-        errs.append(f"source {sid}: read_method invalid: {source.get('read_method')!r}")
+        errs.append(f"source {label}: read_method invalid: {source.get('read_method')!r}")
     if not _is_mentions_living_val(source.get("mentions_living")):
-        errs.append(f"source {sid}: mentions_living must be true, false, or 'unknown'")
+        errs.append(f"source {label}: mentions_living must be true, false, or 'unknown'")
     if source.get("year") is not None and not isinstance(source["year"], int):
-        errs.append(f"source {sid}: year must be int or null")
+        errs.append(f"source {label}: year must be int or null")
     if source.get("census_year") is not None and not isinstance(source["census_year"], int):
-        errs.append(f"source {sid}: census_year must be int or null")
+        errs.append(f"source {label}: census_year must be int or null")
 
     files = source.get("files", [])
     if not isinstance(files, list):
-        errs.append(f"source {sid}: files must be a list")
+        errs.append(f"source {label}: files must be a list")
     else:
         for idx, fe in enumerate(files):
             if not isinstance(fe, dict):
-                errs.append(f"source {sid}.files[{idx}] must be object")
+                errs.append(f"source {label}.files[{idx}] must be object")
                 continue
             ok, perr, _ = validate_project_relpath(
                 None, fe.get("path"), allowed_roots=("sources", "evidence")
             )
             if not ok:
-                errs.append(f"source {sid}.files[{idx}].path invalid: {perr}")
+                errs.append(f"source {label}.files[{idx}].path invalid: {perr}")
             # Require explicit mentions_living on every file entry (fail closed!)
             if "mentions_living" not in fe or not _is_mentions_living_val(fe.get("mentions_living")):
                 errs.append(
-                    f"source {sid}.files[{idx}].mentions_living is required and must be true, false, or 'unknown'"
+                    f"source {label}.files[{idx}].mentions_living is required and must be true, false, or 'unknown'"
                 )
             for pid in fe.get("person_ids") or []:
                 if not _check_id_or_temp(pid, PERSON_ID_RE, allow_temp):
-                    errs.append(f"source {sid}.files[{idx}].person_ids contains invalid id: {pid!r}")
+                    errs.append(f"source {label}.files[{idx}].person_ids contains invalid id: {pid!r}")
+
+    if allow_temp and "staged_files" in source and source["staged_files"] is not None:
+        staged = source["staged_files"]
+        if not isinstance(staged, list):
+            errs.append(f"source {label}: staged_files must be a list")
+        else:
+            for idx, sf in enumerate(staged):
+                if not isinstance(sf, dict):
+                    errs.append(f"source {label}.staged_files[{idx}] must be object")
+                    continue
+                if not isinstance(sf.get("src"), str) or not sf["src"].strip():
+                    errs.append(f"source {label}.staged_files[{idx}].src must be a non-empty path string")
+                ok, perr, _ = validate_project_relpath(
+                    None, sf.get("target_relpath"), allowed_roots=("sources", "evidence")
+                )
+                if not ok:
+                    errs.append(f"source {label}.staged_files[{idx}].target_relpath invalid: {perr}")
+                if "mentions_living" not in sf or not _is_mentions_living_val(sf.get("mentions_living")):
+                    errs.append(
+                        f"source {label}.staged_files[{idx}].mentions_living is required and must be true, false, or 'unknown'"
+                    )
+                for pid in sf.get("person_ids") or []:
+                    if not _check_id_or_temp(pid, PERSON_ID_RE, allow_temp):
+                        errs.append(
+                            f"source {label}.staged_files[{idx}].person_ids contains invalid id: {pid!r}"
+                        )
     return errs
 
 
@@ -944,6 +971,7 @@ def validate_search(search: Any, allow_temp: bool = False) -> list[str]:
     if not isinstance(search, dict):
         return ["search must be a JSON object"]
     qid = search.get("id")
+    label = qid or search.get("temp_id")
     if not allow_temp:
         if not isinstance(qid, str) or not SEARCH_ID_RE.match(qid):
             errs.append(f"search.id invalid: {qid!r}")
@@ -952,29 +980,43 @@ def validate_search(search: Any, allow_temp: bool = False) -> list[str]:
 
     tids = search.get("target_ids", [])
     if not isinstance(tids, list):
-        errs.append(f"search {qid}: target_ids must be a list")
+        errs.append(f"search {label}: target_ids must be a list")
     else:
         for tid in tids:
             if not (
                 _check_id_or_temp(tid, PERSON_ID_RE, allow_temp)
                 or _check_id_or_temp(tid, FAMILY_ID_RE, allow_temp)
             ):
-                errs.append(f"search {qid}: target_ids contains invalid id: {tid!r}")
+                errs.append(f"search {label}: target_ids contains invalid id: {tid!r}")
     if not isinstance(search.get("repository"), str) or not search["repository"].strip():
-        errs.append(f"search {qid}: repository must be a non-empty string")
+        errs.append(f"search {label}: repository must be a non-empty string")
     if search.get("method") not in SEARCH_METHODS:
-        errs.append(f"search {qid}: method invalid: {search.get('method')!r}")
+        errs.append(f"search {label}: method invalid: {search.get('method')!r}")
     if search.get("outcome") not in SEARCH_OUTCOMES:
-        errs.append(f"search {qid}: outcome invalid: {search.get('outcome')!r}")
+        errs.append(f"search {label}: outcome invalid: {search.get('outcome')!r}")
     method = search.get("method")
     outcome = search.get("outcome")
+    if outcome in ("blocked", "incomplete"):
+        rc = search.get("resume_cursor")
+        if not isinstance(rc, str) or not rc.strip():
+            errs.append(
+                f"search {label}: outcome={outcome!r} requires a non-empty resume_cursor"
+            )
+    if "supersedes" in search and search["supersedes"] is not None:
+        sup = search["supersedes"]
+        if not isinstance(sup, list):
+            errs.append(f"search {label}: supersedes must be a list of search IDs (e.g. ['Q-0010'])")
+        else:
+            for sqid in sup:
+                if not _check_id_or_temp(sqid, SEARCH_ID_RE, allow_temp):
+                    errs.append(f"search {label}: supersedes contains invalid search id: {sqid!r}")
     if isinstance(method, str) and (method == "fast_ocr" or method.startswith("vlm_")):
         mv = search.get("model_version")
         if not isinstance(mv, str) or not mv.strip():
-            errs.append(f"search {qid}: method {method!r} requires a non-empty model_version")
+            errs.append(f"search {label}: method {method!r} requires a non-empty model_version")
         if method == "fast_ocr" and outcome == "none":
             errs.append(
-                f"search {qid}: fast_ocr negative search must use outcome='ocr_only', never 'none'"
+                f"search {label}: fast_ocr negative search must use outcome='ocr_only', never 'none'"
             )
     return errs
 
@@ -1096,28 +1138,29 @@ def validate_packet(packet: Any) -> list[str]:
         for sid in upd.get("add_source_ids") or []:
             if not _check_id_or_temp(sid, SOURCE_ID_RE, True):
                 errs.append(f"packet.person_updates[{idx}].add_source_ids invalid: {sid!r}")
-        for pfidx, pf in enumerate(upd.get("add_parent_families") or []):
-            if not isinstance(pf, dict):
-                errs.append(f"packet.person_updates[{idx}].add_parent_families[{pfidx}] must be object")
-                continue
-            if not _check_id_or_temp(pf.get("family_id"), FAMILY_ID_RE, True):
-                errs.append(
-                    f"packet.person_updates[{idx}].add_parent_families[{pfidx}].family_id invalid: {pf.get('family_id')!r}"
-                )
-            if "pedigree" in pf and pf["pedigree"] is not None and pf["pedigree"] not in PEDIGREE_VALUES:
-                errs.append(
-                    f"packet.person_updates[{idx}].add_parent_families[{pfidx}].pedigree invalid: {pf['pedigree']!r}"
-                )
-            if "confidence" in pf and pf["confidence"] is not None and pf["confidence"] not in EDGE_CONFIDENCE_VALUES:
-                errs.append(
-                    f"packet.person_updates[{idx}].add_parent_families[{pfidx}].confidence invalid: {pf['confidence']!r}"
-                )
-            if pf.get("decision_id") is not None and not _check_id_or_temp(
-                pf["decision_id"], DECISION_ID_RE, True
-            ):
-                errs.append(
-                    f"packet.person_updates[{idx}].add_parent_families[{pfidx}].decision_id invalid"
-                )
+        for pf_key in ("add_parent_families", "update_parent_families"):
+            for pfidx, pf in enumerate(upd.get(pf_key) or []):
+                if not isinstance(pf, dict):
+                    errs.append(f"packet.person_updates[{idx}].{pf_key}[{pfidx}] must be object")
+                    continue
+                if not _check_id_or_temp(pf.get("family_id"), FAMILY_ID_RE, True):
+                    errs.append(
+                        f"packet.person_updates[{idx}].{pf_key}[{pfidx}].family_id invalid: {pf.get('family_id')!r}"
+                    )
+                if "pedigree" in pf and pf["pedigree"] is not None and pf["pedigree"] not in PEDIGREE_VALUES:
+                    errs.append(
+                        f"packet.person_updates[{idx}].{pf_key}[{pfidx}].pedigree invalid: {pf['pedigree']!r}"
+                    )
+                if "confidence" in pf and pf["confidence"] is not None and pf["confidence"] not in EDGE_CONFIDENCE_VALUES:
+                    errs.append(
+                        f"packet.person_updates[{idx}].{pf_key}[{pfidx}].confidence invalid: {pf['confidence']!r}"
+                    )
+                if pf.get("decision_id") is not None and not _check_id_or_temp(
+                    pf["decision_id"], DECISION_ID_RE, True
+                ):
+                    errs.append(
+                        f"packet.person_updates[{idx}].{pf_key}[{pfidx}].decision_id invalid"
+                    )
         for fid in upd.get("add_spouse_families") or []:
             if not _check_id_or_temp(fid, FAMILY_ID_RE, True):
                 errs.append(f"packet.person_updates[{idx}].add_spouse_families invalid: {fid!r}")

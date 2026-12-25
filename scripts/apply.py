@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,53 @@ class DuplicatePersonError(ValueError):
     def __init__(self, message: str, duplicates: list[dict[str, Any]]) -> None:
         super().__init__(message)
         self.duplicates = duplicates
+
+
+class DuplicatePacketError(ValueError):
+    """Raised when an identical Finding Packet has already been applied to this project."""
+
+    def __init__(self, message: str, sha256: str, previous: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.sha256 = sha256
+        self.previous = previous
+
+
+def _packet_canonical_sha256(packet: dict[str, Any]) -> str:
+    payload = json.dumps(packet, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _applied_packets_path(root_path: Path) -> Path:
+    return root_path / ".gen" / "applied-packets.jsonl"
+
+
+def _load_applied_packets(root_path: Path) -> dict[str, dict[str, Any]]:
+    path = _applied_packets_path(root_path)
+    if not path.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+            if isinstance(rec, dict) and isinstance(rec.get("sha256"), str):
+                out[rec["sha256"]] = rec
+        except json.JSONDecodeError:
+            continue
+    return out
+
+
+def _record_applied_packets(root_path: Path, entries: list[dict[str, Any]]) -> None:
+    if not entries:
+        return
+    path = _applied_packets_path(root_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        for rec in entries:
+            fh.write(json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _norm_token(text: str | None) -> str:
@@ -647,7 +695,7 @@ def _validate_proposed_store(store: store_mod.GenealogyStore, current_year: int)
         errs.extend(schema.validate_source(s, allow_temp=False))
         for fe in s.get("files") or []:
             ok, perr, _ = schema.validate_project_relpath(
-                store.root, fe.get("path"), allowed_roots=("sources", "evidence"), check_exists=False
+                store.root, fe.get("path"), allowed_roots=("sources", "evidence"), check_exists=True
             )
             if not ok:
                 errs.append(f"Invalid file path in {sid}: {perr}")
@@ -682,11 +730,22 @@ def _validate_proposed_store(store: store_mod.GenealogyStore, current_year: int)
         if d.get("supersedes") and d["supersedes"] not in decision_ids:
             errs.append(f"Dangling supersedes ref in decision {d.get('id')}: {d['supersedes']}")
 
+    privacy_ctx = schema.build_privacy_context(store, current_year)
+    living_ids = privacy_ctx["living_ids"]
+    search_ids = {q.get("id") for q in store.searches if q.get("id")}
+
     for q in store.searches:
         errs.extend(schema.validate_search(q, allow_temp=False))
         for tid in q.get("target_ids") or []:
             if tid not in people_ids and tid not in family_ids:
                 errs.append(f"Dangling target_id in search {q.get('id')}: {tid}")
+            elif tid in living_ids:
+                errs.append(
+                    f"Search {q.get('id')} targets living person {tid} (living-person research forbidden)"
+                )
+        for sup_id in q.get("supersedes") or []:
+            if sup_id not in search_ids:
+                errs.append(f"Dangling supersedes ref in search {q.get('id')}: {sup_id}")
 
     for a in store.associates:
         errs.extend(schema.validate_associate(a, allow_temp=False))
@@ -708,13 +767,35 @@ def apply_packet(
     current_year: int | None = None,
 ) -> dict[str, Any]:
     """Validate and apply a worker finding packet atomically under an exclusive process lock."""
-    root_path = Path(root).resolve()
-    pkt_path = Path(packet_path).resolve()
-    packet = json.loads(pkt_path.read_text(encoding="utf-8"))
+    res = apply_packets(
+        root=root,
+        packet_paths=[packet_path],
+        dry_run=dry_run,
+        force=force,
+        current_year=current_year,
+    )
+    return res["packets"][0]
 
-    errors = schema.validate_packet(packet)
-    if errors:
-        raise ValueError("Invalid finding packet:\n  - " + "\n  - ".join(errors))
+
+def apply_packets(
+    root: Path | str,
+    packet_paths: list[Path | str],
+    dry_run: bool = False,
+    force: bool = False,
+    current_year: int | None = None,
+) -> dict[str, Any]:
+    """Validate and apply one or more Finding Packets in a single atomic transaction."""
+    if not packet_paths:
+        raise ValueError("No packet paths provided.")
+    root_path = Path(root).resolve()
+    loaded: list[tuple[Path, dict[str, Any], str]] = []
+    for raw_p in packet_paths:
+        pkt_path = Path(raw_p).expanduser().resolve()
+        packet = json.loads(pkt_path.read_text(encoding="utf-8"))
+        errors = schema.validate_packet(packet)
+        if errors:
+            raise ValueError(f"Invalid finding packet ({pkt_path.name}):\n  - " + "\n  - ".join(errors))
+        loaded.append((pkt_path, packet, _packet_canonical_sha256(packet)))
 
     gen_dir = root_path / ".gen"
     gen_dir.mkdir(parents=True, exist_ok=True)
@@ -723,9 +804,9 @@ def apply_packet(
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            return _apply_packet_locked(
+            return _apply_packets_locked(
                 root_path=root_path,
-                packet=packet,
+                loaded=loaded,
                 dry_run=dry_run,
                 force=force,
                 current_year=current_year,
@@ -734,17 +815,221 @@ def apply_packet(
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-def _apply_packet_locked(
-    root_path: Path,
+def apply_packet_dict(
+    root: Path | str,
     packet: dict[str, Any],
+    *,
+    label: str = "inline.packet.json",
+    dry_run: bool = False,
+    force: bool = False,
+    current_year: int | None = None,
+) -> dict[str, Any]:
+    """Validate and apply an in-memory Finding Packet dict atomically."""
+    root_path = Path(root).resolve()
+    errors = schema.validate_packet(packet)
+    if errors:
+        raise ValueError(f"Invalid finding packet ({label}):\n  - " + "\n  - ".join(errors))
+    gen_dir = root_path / ".gen"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = gen_dir / "apply.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            res = _apply_packets_locked(
+                root_path=root_path,
+                loaded=[(root_path / label, packet, _packet_canonical_sha256(packet))],
+                dry_run=dry_run,
+                force=force,
+                current_year=current_year,
+            )
+            return res["packets"][0]
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def record_decision(
+    root: Path | str,
+    *,
+    target: str,
+    ruling: str,
+    confidence: str,
+    rationale: str,
+    supporting_claims: list[str] | None = None,
+    conflicting_claims: list[str] | None = None,
+    supersedes: str | None = None,
+    pedigree: str | None = None,
+    decided_by: str = "lead",
+    sync_edge: bool = True,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Record a lead/human adjudication decision and atomically sync reciprocal parent/child edges."""
+    packet: dict[str, Any] = {
+        "schema_version": schema.SCHEMA_VERSION,
+        "worker_id": f"gen-decide-{decided_by}",
+        "created_at": schema.utc_now_iso(),
+        "new_sources": [],
+        "new_people": [],
+        "new_families": [],
+        "person_updates": [],
+        "claims": [],
+        "decisions": [
+            {
+                "temp_id": "$d1",
+                "target": target,
+                "ruling": ruling,
+                "confidence": confidence,
+                "supporting_claims": list(supporting_claims or []),
+                "conflicting_claims": list(conflicting_claims or []),
+                "supersedes": supersedes,
+                "rationale": rationale,
+                "decided_by": decided_by,
+            }
+        ],
+        "searches": [],
+        "associates": [],
+        "merges": [],
+    }
+    m = schema.EDGE_TARGET_RE.match(target)
+    synced_edge: dict[str, Any] | None = None
+    if m and sync_edge and ruling in ("accept", "tentative"):
+        child_id, fam_id = m.group(1), m.group(2)
+        pf_entry: dict[str, Any] = {
+            "family_id": fam_id,
+            "confidence": confidence,
+            "decision_id": "$d1",
+        }
+        if pedigree:
+            pf_entry["pedigree"] = pedigree
+        packet["person_updates"].append(
+            {
+                "person_id": child_id,
+                "update_parent_families": [pf_entry],
+            }
+        )
+        synced_edge = {
+            "person_id": child_id,
+            "family_id": fam_id,
+            "confidence": confidence,
+            "pedigree": pedigree,
+        }
+    summary = apply_packet_dict(
+        root,
+        packet,
+        label=f"decide-{target}.packet.json",
+        dry_run=dry_run,
+        force=True,
+    )
+    decision_id = summary["temp_map"]["$d1"]
+    return {
+        "dry_run": dry_run,
+        "decision_id": decision_id,
+        "target": target,
+        "ruling": ruling,
+        "confidence": confidence,
+        "synced_edge": synced_edge,
+        "updated_people": summary["updated_people"],
+        "updated_families": summary["updated_families"],
+        "totals": summary["totals"],
+    }
+
+
+def _apply_packets_locked(
+    root_path: Path,
+    loaded: list[tuple[Path, dict[str, Any], str]],
     dry_run: bool,
     force: bool,
     current_year: int | None,
 ) -> dict[str, Any]:
     cy = current_year if current_year is not None else schema.get_current_year()
     store = store_mod.GenealogyStore(root_path)
-    warnings: list[str] = []
+    already_applied = _load_applied_packets(root_path)
+    batch_digests: set[str] = set()
 
+    summaries: list[dict[str, Any]] = []
+    receipts: list[dict[str, Any]] = []
+
+    for pkt_path, packet, digest in loaded:
+        warnings: list[str] = []
+        if digest in already_applied or digest in batch_digests:
+            prev = already_applied.get(digest) or {"packet": str(pkt_path.name), "applied_at": "same batch"}
+            msg = (
+                f"Packet {pkt_path.name} (sha256={digest[:12]}) was already applied "
+                f"(previous={prev.get('packet')} at {prev.get('applied_at')}); "
+                "pass --force only if you intentionally want to re-apply it."
+            )
+            if not dry_run and not force:
+                raise DuplicatePacketError(msg, digest, prev)
+            warnings.append(msg)
+        batch_digests.add(digest)
+
+        summary = _mutate_store_for_packet(
+            store=store,
+            packet=packet,
+            dry_run=dry_run,
+            force=force,
+            cy=cy,
+            warnings=warnings,
+        )
+        summary["packet"] = str(pkt_path)
+        summary["sha256"] = digest
+        summaries.append(summary)
+        receipts.append(
+            {
+                "sha256": digest,
+                "packet": pkt_path.name,
+                "worker_id": packet.get("worker_id"),
+                "applied_at": schema.utc_now_iso(),
+                "minted": {k: len(v) for k, v in summary["minted"].items() if v},
+            }
+        )
+
+    # Complete pre-save validation of the entire proposed store BEFORE writing anything
+    store_errors = _validate_proposed_store(store, cy)
+    if store_errors:
+        raise ValueError(
+            "Proposed store failed pre-save integrity validation:\n  - " + "\n  - ".join(store_errors)
+        )
+
+    # Stage SQLite index BEFORE writing files so any index/FK/duplicate-event failure aborts cleanly
+    if not dry_run:
+        staged_db = store_mod.stage_sqlite_index(store)
+        try:
+            store.save_all()
+            os.replace(staged_db, root_path / ".gen" / "index.sqlite")
+            _record_applied_packets(root_path, receipts)
+        except Exception:
+            staged_db.unlink(missing_ok=True)
+            raise
+
+    totals = {
+        "people": len(store.people),
+        "families": len(store.families),
+        "sources": len(store.sources),
+        "claims": len(store.claims),
+        "decisions": len(store.decisions),
+        "searches": len(store.searches),
+        "associates": len(store.associates),
+    }
+    for s in summaries:
+        s["totals"] = totals
+
+    return {
+        "dry_run": dry_run,
+        "applied_count": len(summaries),
+        "packets": summaries,
+        "totals": totals,
+    }
+
+
+def _mutate_store_for_packet(
+    *,
+    store: store_mod.GenealogyStore,
+    packet: dict[str, Any],
+    dry_run: bool,
+    force: bool,
+    cy: int,
+    warnings: list[str],
+) -> dict[str, Any]:
     # 1. Duplicate-person check before minting any new person
     duplicate_blocks: list[dict[str, Any]] = []
     simulated_people = dict(store.people)
@@ -1000,25 +1285,26 @@ def _apply_packet_locked(
             if sid not in person.setdefault("source_ids", []):
                 person["source_ids"].append(sid)
 
-        for pf in upd.get("add_parent_families") or []:
-            fid = _resolve_typed(
-                pf["family_id"], ("family",), temp_by_type, temp_map, f"person_updates[{idx}].add_parent_families"
-            )
-            did = _resolve_typed(
-                pf.get("decision_id"),
-                ("decision",),
-                temp_by_type,
-                temp_map,
-                f"person_updates[{idx}].add_parent_families.decision_id",
-            )
-            _ensure_family_child_link(
-                store,
-                fid,
-                pid,
-                pedigree=pf.get("pedigree"),
-                confidence=pf.get("confidence"),
-                decision_id=did,
-            )
+        for pf_key in ("add_parent_families", "update_parent_families"):
+            for pf in upd.get(pf_key) or []:
+                fid = _resolve_typed(
+                    pf["family_id"], ("family",), temp_by_type, temp_map, f"person_updates[{idx}].{pf_key}"
+                )
+                did = _resolve_typed(
+                    pf.get("decision_id"),
+                    ("decision",),
+                    temp_by_type,
+                    temp_map,
+                    f"person_updates[{idx}].{pf_key}.decision_id",
+                )
+                _ensure_family_child_link(
+                    store,
+                    fid,
+                    pid,
+                    pedigree=pf.get("pedigree"),
+                    confidence=pf.get("confidence"),
+                    decision_id=did,
+                )
 
         for sf in upd.get("add_spouse_families") or []:
             fid = _resolve_typed(
@@ -1174,30 +1460,38 @@ def _apply_packet_locked(
         )
 
     for entry, qid in zip(packet.get("searches") or [], search_ids):
-        store.searches.append(
-            {
-                "id": qid,
-                "target_ids": _resolve_typed_list(
-                    entry.get("target_ids"),
-                    ("person", "family"),
-                    temp_by_type,
-                    temp_map,
-                    f"search {qid}.target_ids",
-                ),
-                "repository": entry["repository"],
-                "host": entry.get("host"),
-                "collection": entry.get("collection"),
-                "query": entry.get("query"),
-                "method": entry["method"],
-                "model_version": entry.get("model_version"),
-                "coverage": entry.get("coverage"),
-                "outcome": entry["outcome"],
-                "resume_cursor": entry.get("resume_cursor"),
-                "reopen_if": entry.get("reopen_if"),
-                "notes": entry.get("notes"),
-                "recorded_at": entry.get("recorded_at") or now,
-            }
+        sup_ids = _resolve_typed_list(
+            entry.get("supersedes"),
+            ("search",),
+            temp_by_type,
+            temp_map,
+            f"search {qid}.supersedes",
         )
+        search_rec: dict[str, Any] = {
+            "id": qid,
+            "target_ids": _resolve_typed_list(
+                entry.get("target_ids"),
+                ("person", "family"),
+                temp_by_type,
+                temp_map,
+                f"search {qid}.target_ids",
+            ),
+            "repository": entry["repository"],
+            "host": entry.get("host"),
+            "collection": entry.get("collection"),
+            "query": entry.get("query"),
+            "method": entry["method"],
+            "model_version": entry.get("model_version"),
+            "coverage": entry.get("coverage"),
+            "outcome": entry["outcome"],
+            "resume_cursor": entry.get("resume_cursor"),
+            "reopen_if": entry.get("reopen_if"),
+            "notes": entry.get("notes"),
+            "recorded_at": entry.get("recorded_at") or now,
+        }
+        if sup_ids:
+            search_rec["supersedes"] = sup_ids
+        store.searches.append(search_rec)
 
     for entry, aid in zip(packet.get("associates") or [], associate_ids):
         store.associates.append(
@@ -1244,23 +1538,6 @@ def _apply_packet_locked(
         if pid in store.people and not store.people[pid].get("merged_into"):
             store.people[pid]["ahnentafel"] = info["ahnentafel"]
 
-    # 11. Complete pre-save validation of the entire proposed store BEFORE writing anything
-    store_errors = _validate_proposed_store(store, cy)
-    if store_errors:
-        raise ValueError(
-            "Proposed store failed pre-save integrity validation:\n  - " + "\n  - ".join(store_errors)
-        )
-
-    # 12. Stage SQLite index BEFORE writing files so any index/FK/duplicate-event failure aborts cleanly
-    if not dry_run:
-        staged_db = store_mod.stage_sqlite_index(store)
-        try:
-            store.save_all()
-            os.replace(staged_db, root_path / ".gen" / "index.sqlite")
-        except Exception:
-            staged_db.unlink(missing_ok=True)
-            raise
-
     return {
         "dry_run": dry_run,
         "worker_id": packet.get("worker_id"),
@@ -1270,13 +1547,4 @@ def _apply_packet_locked(
         "updated_families": updated_families,
         "merges": applied_merges,
         "warnings": warnings,
-        "totals": {
-            "people": len(store.people),
-            "families": len(store.families),
-            "sources": len(store.sources),
-            "claims": len(store.claims),
-            "decisions": len(store.decisions),
-            "searches": len(store.searches),
-            "associates": len(store.associates),
-        },
     }

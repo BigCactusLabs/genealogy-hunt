@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import http.client
 import io
 import json
 import subprocess
@@ -504,6 +505,112 @@ class ArchiveFetchTests(unittest.TestCase):
         self.assertEqual(res["exit_code"], 3)
         self.assertEqual(len(transport.calls), 1)
 
+    def test_robots_redirect_path_prefixes_overrides_retry_sandbox_and_shard_403(self):
+        # 1. robots.txt follows 301/302/307 redirects and caches under original origin key
+        cfg = self._write_cfg({
+            "redir-rob.test": {"policy": "allow", "min_delay_sec": 0.0},
+            "www.redir-rob.test": {"policy": "allow", "min_delay_sec": 0.0},
+            "tile.example.test": {
+                "policy": "allow",
+                "allowed_path_prefixes": ["/text-services/", "/image-services/"],
+                "min_delay_sec": 0.0,
+                "skip_robots": True,
+            },
+            "ia801601.us.archive.org": {"policy": "allow", "min_delay_sec": 0.0, "skip_robots": True},
+        })
+        r_start = "https://redir-rob.test/robots.txt"
+        r_dest = "https://www.redir-rob.test/robots.txt"
+        target_ok = "https://redir-rob.test/item/1"
+        transport = FakeTransport({
+            r_start: archive_fetch._HttpResponse(301, {"Location": r_dest}, b"", r_start),
+            r_dest: archive_fetch._HttpResponse(200, {"Content-Type": "text/plain"}, b"User-agent: *\nAllow: /\n", r_dest),
+            target_ok: archive_fetch._HttpResponse(200, {"Content-Type": "text/plain"}, b"ok-data", target_ok),
+        })
+        res_rob = archive_fetch.fetch_url(
+            target_ok, project="t", run_id="r-rdir", blocked_hosts_path=cfg, cache_root=self.cache, transport=transport, sleep_fn=lambda _: None
+        )
+        self.assertEqual(res_rob["status"], "ok")
+        self.assertTrue((self.cache / "robots" / "https_redir-rob.test_443.txt").exists())
+
+        # 2. allowed_path_prefixes blocks disallowed path before network with NO cooldown
+        bad_tile = "https://tile.example.test/storage-services/service/item.jpg"
+        ok_tile = "https://tile.example.test/text-services/word/item.txt"
+        t2 = FakeTransport({
+            ok_tile: archive_fetch._HttpResponse(200, {"Content-Type": "text/plain"}, b"hello", ok_tile),
+        })
+        r_bad_path = archive_fetch.fetch_url(bad_tile, project="t", run_id="r-path", blocked_hosts_path=cfg, cache_root=self.cache, transport=t2)
+        self.assertEqual(r_bad_path["status"], "blocked")
+        self.assertEqual(r_bad_path["policy"], "path_disallowed")
+        self.assertEqual(r_bad_path["exit_code"], 3)
+        self.assertEqual(t2.calls, [])
+        r_ok_path = archive_fetch.fetch_url(ok_tile, project="t", run_id="r-path", blocked_hosts_path=cfg, cache_root=self.cache, transport=t2)
+        self.assertEqual(r_ok_path["status"], "ok")
+
+        # 3. host-overrides.json merges cleanly on top of base policy
+        ov_path = self.cache / "host-overrides.json"
+        ov_path.parent.mkdir(parents=True, exist_ok=True)
+        ov_path.write_text(json.dumps({
+            "hosts": {
+                "custom-local.example.test": {"policy": "allow", "min_delay_sec": 0.0, "skip_robots": True},
+            }
+        }), encoding="utf-8")
+        merged_cfg = archive_fetch.load_blocked_hosts(cfg, overrides_path=ov_path)
+        self.assertIn("custom-local.example.test", merged_cfg["hosts"])
+
+        # 4. Transient IncompleteRead / HTTP 500 retries once and succeeds
+        flaky_url = "https://tile.example.test/text-services/flaky.txt"
+        attempts = {"n": 0}
+
+        def flaky_transport(url, timeout=30.0, headers=None):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise http.client.IncompleteRead(b"partial")
+            return archive_fetch._HttpResponse(200, {"Content-Type": "text/plain"}, b"recovered", url)
+
+        r_retry = archive_fetch.fetch_url(
+            flaky_url, project="t", run_id="r-retry", blocked_hosts_path=cfg, cache_root=self.cache,
+            transport=flaky_transport, sleep_fn=lambda _: None,
+        )
+        self.assertEqual(r_retry["status"], "ok")
+        self.assertEqual(attempts["n"], 2)
+
+        # 5. Sandbox proxy 403 -> policy=sandbox_domain_blocked, exit 3, NO cooldown, NO retry
+        proxy_calls = {"n": 0}
+
+        def proxy_blocked_transport(url, timeout=30.0, headers=None):
+            proxy_calls["n"] += 1
+            raise OSError("Tunnel connection failed: 403 Forbidden")
+
+        r_sbx = archive_fetch.fetch_url(
+            "https://tile.example.test/text-services/sbx.txt", project="t", run_id="r-sbx",
+            blocked_hosts_path=cfg, cache_root=self.cache, transport=proxy_blocked_transport, sleep_fn=lambda _: None,
+        )
+        self.assertEqual(r_sbx["status"], "blocked")
+        self.assertEqual(r_sbx["policy"], "sandbox_domain_blocked")
+        self.assertEqual(r_sbx["exit_code"], 3)
+        self.assertEqual(proxy_calls["n"], 1)
+
+        # 6. Non-challenge 403 on ia*.archive.org shard does NOT apply 24h shard-wide cooldown
+        u_dark = "https://ia801601.us.archive.org/1/items/dark/page.jpg"
+        u_pub = "https://ia801601.us.archive.org/1/items/pub/page.jpg"
+        t_shard = FakeTransport({
+            u_dark: archive_fetch._HttpResponse(403, {"Content-Type": "text/plain"}, b"Access Denied", u_dark),
+            u_pub: archive_fetch._HttpResponse(200, {"Content-Type": "image/jpeg"}, MIN_JPEG, u_pub),
+        })
+        r_dark = archive_fetch.fetch_url(u_dark, project="t", run_id="r-sh", blocked_hosts_path=cfg, cache_root=self.cache, transport=t_shard)
+        self.assertEqual(r_dark["status"], "blocked")
+        self.assertEqual(r_dark["policy"], "item_forbidden")
+        self.assertNotIn("cooldown_until", r_dark)
+        r_pub = archive_fetch.fetch_url(u_pub, project="t", run_id="r-sh", blocked_hosts_path=cfg, cache_root=self.cache, transport=t_shard)
+        self.assertEqual(r_pub["status"], "ok")
+
+        # 7. clear_host_cooldown clears cooldown cleanly and -o flag parses
+        archive_fetch._set_host_cooldown("cool.test", 3600, "http_403", self.cache)
+        clr = archive_fetch.clear_host_cooldown("cool.test", cache_root=self.cache)
+        self.assertTrue(clr["cleared"])
+        parsed_cli = archive_fetch.build_parser().parse_args(["https://example.test/x", "-o", "/tmp/out.jpg"])
+        self.assertEqual(parsed_cli.out, "/tmp/out.jpg")
+
 
 class CensusScanTests(unittest.TestCase):
     def setUp(self):
@@ -558,12 +665,31 @@ class CensusScanTests(unittest.TestCase):
         self.assertEqual(m_res["status"], "ok")
         self.assertEqual(m_res["count"], 4)
 
-        # refuse outputs inside sources/ or evidence/.
+        # refuse outputs inside sources/ or evidence/ by default, allow when allow_project_out=True
         for bad_dir in (base / "proj" / "sources" / "crop.jpg", base / "proj" / "evidence" / "m.jpg"):
             with self.assertRaises(ValueError):
                 census_scan.crop_image(imgs[0], (0.0, 0.0, 0.5, 0.5), bad_dir)
             with self.assertRaises(ValueError):
                 census_scan.build_montage(imgs, (0.0, 0.0, 0.5, 0.5), bad_dir)
+        ok_proj = census_scan.crop_image(
+            imgs[0], (0.0, 0.0, 0.5, 0.5), base / "proj" / "sources" / "approved.jpg", allow_project_out=True
+        )
+        self.assertEqual(ok_proj["status"], "ok")
+        self.assertTrue((base / "proj" / "sources" / "approved.jpg").is_file())
+
+    def test_fetch_leaves_item_flag_alias(self):
+        out_dir = Path(self.tmp.name) / "leaves_item"
+        fake_ok = {"status": "ok", "bytes": 24, "media_kind": "jpg", "cached": False}
+        with mock.patch.object(archive_fetch, "fetch_url", return_value=fake_ok):
+            args = census_scan.build_parser().parse_args([
+                "fetch-leaves", "--item", "reelAlias", "--leaves", "5",
+                "--project", "t", "--run-id", "r-alias", "--out-dir", str(out_dir),
+            ])
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = args.func(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["archive_org_id"], "reelAlias")
 
     def test_fetch_leaves_cap_collision_free_keys_and_partial_error(self):
         out_dir = Path(self.tmp.name) / "leaves"
@@ -849,6 +975,59 @@ class OcrGuardTests(unittest.TestCase):
         p_vlm_help = subprocess.run([sys.executable, str(vlm_py), "--help"], capture_output=True, text=True)
         self.assertEqual(p_vlm_help.returncode, 0, p_vlm_help.stderr)
         self.assertIn("--region", p_vlm_help.stdout)
+
+    def test_sandbox_metal_vision_diagnostics_and_tesseract_fallback(self):
+        # 1. VLM Metal crash -> sandbox_no_metal error_code + hint
+        def metal_fail_runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="ImportError: [metal::load_device] No Metal device available"
+            )
+
+        r_metal = ocr_guard.run_ocr(
+            [str(self.good_jpg)], hand="script", model="kurrent", pre_cropped=True,
+            project="t", cache_root=self.cache, runner=metal_fail_runner,
+        )
+        self.assertEqual(r_metal["status"], "error")
+        self.assertEqual(r_metal.get("error_code"), "sandbox_no_metal")
+        self.assertIn("tesseract", r_metal.get("hint", ""))
+
+        # 2. Apple Vision empty output -> sandbox_vision_empty warning_code (not when --grep is set)
+        def empty_vision_runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="=== page.jpg ===\n\n", stderr="")
+
+        r_vis = ocr_guard.run_ocr(
+            [str(self.good_jpg)], hand="print", model="fast", project="t",
+            cache_root=self.cache, runner=empty_vision_runner,
+        )
+        self.assertEqual(r_vis["status"], "ok")
+        self.assertEqual(r_vis.get("warning_code"), "sandbox_vision_empty")
+
+        r_vis_grep = ocr_guard.run_ocr(
+            [str(self.good_jpg)], hand="print", model="fast", grep="Smith", project="t",
+            cache_root=self.cache, runner=empty_vision_runner,
+        )
+        self.assertNotIn("warning_code", r_vis_grep)
+
+        # 3. Print tesseract fallback redacts SSNs and refuses PDFs cleanly
+        def tess_runner(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout="John Doe 123-45-6789 printed", stderr="")
+
+        r_tess = ocr_guard.run_ocr(
+            [str(self.good_jpg)], hand="print", model="tesseract", project="t",
+            cache_root=self.cache, runner=tess_runner,
+        )
+        self.assertEqual(r_tess["status"], "ok")
+        self.assertEqual(r_tess["method"], "fast_ocr")
+        self.assertEqual(r_tess["model_version"], "tesseract-ocr")
+        self.assertEqual(r_tess["ssn_redacted"], 1)
+        self.assertNotIn("123-45-6789", Path(r_tess["output_path"]).read_text(encoding="utf-8"))
+
+        r_tess_pdf = ocr_guard.run_ocr(
+            [str(self.good_pdf)], hand="print", model="tesseract", project="t",
+            cache_root=self.cache, runner=tess_runner,
+        )
+        self.assertEqual(r_tess_pdf["status"], "refused")
+        self.assertEqual(r_tess_pdf["exit_code"], 2)
 
 
 if __name__ == "__main__":

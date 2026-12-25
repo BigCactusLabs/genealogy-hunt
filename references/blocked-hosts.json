@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-23",
+  "updated_at": "2026-12-24",
   "default_min_delay_sec": 2.0,
   "hosts": {
     "matricula-online.eu": {
@@ -39,6 +39,10 @@
       "policy": "by_hand_only",
       "reason": "Terms forbid automated access."
     },
+    "newsdex.chpl.org": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt Disallow: /."
+    },
     "stevemorse.org": {
       "policy": "by_hand_only",
       "reason": "robots.txt explicitly blocks AI agents."
@@ -55,9 +59,105 @@
       "policy": "by_hand_only",
       "reason": "Zamrsk image host (paired with aron.vychodoceskearchivy.cz)."
     },
+    "digi.ceskearchivy.cz": {
+      "policy": "by_hand_only",
+      "reason": "Trebon regional archive: robots.txt restricts automated agents."
+    },
+    "ebadatelna.soapraha.cz": {
+      "policy": "by_hand_only",
+      "reason": "Prague regional archive: robots.txt restricts automated agents."
+    },
+    "tamacounty.historyarchives.online": {
+      "policy": "by_hand_only",
+      "reason": "Cloudflare Turnstile gate; vendor robots.txt blocks AI agents."
+    },
     "genealogycenter.info": {
       "policy": "by_hand_only",
       "reason": "429 + proof-of-work gate."
+    },
+    "cookcountyclerkil.gov": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows AI agents."
+    },
+    "ohiohistory.org": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows AI agents."
+    },
+    "donslist.net": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows ClaudeBot."
+    },
+    "iowagravestones.org": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows ClaudeBot."
+    },
+    "iowawpagraves.org": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows ClaudeBot."
+    },
+    "glorecords.blm.gov": {
+      "policy": "by_hand_only",
+      "reason": "Scripted requests hit a bot challenge page; browse and download land patents in a browser."
+    },
+    "newspapers.library.in.gov": {
+      "policy": "by_hand_only",
+      "reason": "Hoosier State Chronicles returns HTTP 403 on robots.txt to automated clients."
+    },
+    "babel.hathitrust.org": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows /cgi/ (search, page viewer, page images) for automated agents."
+    },
+    "digital.lib.uiowa.edu": {
+      "policy": "by_hand_only",
+      "reason": "CONTENTdm portal returns HTTP 403 on robots.txt to automated clients."
+    },
+    "digital.statelib.lib.in.us": {
+      "policy": "by_hand_only",
+      "reason": "CONTENTdm portal returns HTTP 403 on robots.txt to automated clients."
+    },
+    "digital.slub-dresden.de": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows ClaudeBot across the host."
+    },
+    "sachsen.digital": {
+      "policy": "by_hand_only",
+      "reason": "robots.txt disallows ClaudeBot."
+    },
+    "archive.nrw.de": {
+      "policy": "by_hand_only",
+      "reason": "Protected by Anubis PoW gate; use www.landesarchiv-nrw.de DFG-Viewer METS/JPEG links where available, or browse by hand."
+    },
+    "www.archive.nrw.de": {
+      "policy": "by_hand_only",
+      "reason": "Protected by Anubis PoW gate; use www.landesarchiv-nrw.de DFG-Viewer METS/JPEG links where available, or browse by hand."
+    },
+    "digitalarchives.wa.gov": {
+      "policy": "by_hand_only",
+      "reason": "Automated requests hit HTTP 403/WAF block; search in a human browser."
+    },
+    "kansashistory.gov": {
+      "policy": "by_hand_only",
+      "reason": "Automated requests hit HTTP 403/WAF block; search in a human browser."
+    },
+    "www.kansashistory.gov": {
+      "policy": "by_hand_only",
+      "reason": "Automated requests hit HTTP 403/WAF block; search in a human browser."
+    },
+    "oregonnews.uoregon.edu": {
+      "policy": "by_hand_only",
+      "reason": "Returns HTTP 403 / bot block to automated clients; search in a human browser."
+    },
+    "civilrecords.irishgenealogy.ie": {
+      "policy": "by_hand_only",
+      "reason": "CAPTCHA-gated civil registration portal; human browser only."
+    },
+    "epublications.marquette.edu": {
+      "policy": "by_hand_only",
+      "reason": "Returns HTTP 403 to automated clients."
+    },
+    "www.e-yearbook.com": {
+      "policy": "by_hand_only",
+      "reason": "Subscription/bot-blocked commercial portal."
     },
     "nominatim.openstreetmap.org": {
       "policy": "by_hand_only",
@@ -70,6 +170,14 @@
     "registers.nli.ie": {
       "policy": "human_browser_only",
       "reason": "NLI terms restrict automated scraping; use human browser or user-approved no-login browser automation."
+    },
+    "historicpittsburgh.org": {
+      "policy": "human_browser_only",
+      "reason": "Refuses plain fetches; use human browser or user-approved no-login browser automation."
+    },
+    "ilsos.gov": {
+      "policy": "human_browser_only",
+      "reason": "Illinois death index blocks plain fetches; use human browser or user-approved no-login browser automation."
     },
     "archives.vosges.fr": {
       "policy": "by_hand_only",
@@ -97,10 +205,14 @@
     },
     "tile.loc.gov": {
       "policy": "allow",
+      "allowed_path_prefixes": [
+        "/text-services/",
+        "/image-services/"
+      ],
       "min_delay_sec": 2.0,
       "max_per_run": 60,
       "skip_robots": false,
-      "reason": "Authorized image/text links returned by loc.gov fo=json API."
+      "reason": "Authorized image/text links returned by loc.gov fo=json API. Machine-enforced to /text-services/ and /image-services/ because /storage-services/ returns HTTP 403."
     },
     "archive.org": {
       "policy": "allow",
@@ -139,12 +251,47 @@
       "skip_robots": true,
       "reason": "Official Irish 1901/1911 Census JSON API."
     },
+    "nl-ams-1.linodeobjects.com": {
+      "policy": "allow",
+      "min_delay_sec": 1.0,
+      "max_per_run": 100,
+      "skip_robots": true,
+      "reason": "Official National Archives of Ireland 1901/1911 census PDF object storage returned by api-census.nationalarchives.ie (S3 bucket returns 403 on /robots.txt)."
+    },
     "c26-api.nationalarchives.ie": {
       "policy": "allow",
       "min_delay_sec": 1.0,
       "max_per_run": 60,
       "skip_robots": true,
       "reason": "Official Irish 1926 Census JSON API (opened April 2026)."
+    },
+    "www.landesarchiv-nrw.de": {
+      "policy": "allow",
+      "min_delay_sec": 1.0,
+      "max_per_run": 200,
+      "skip_robots": false,
+      "reason": "Landesarchiv NRW public DFG-Viewer METS XML and data02/data03 JPEG image servers (distinct from archive.nrw.de Anubis gateway)."
+    },
+    "cdm15155.contentdm.oclc.org": {
+      "policy": "allow",
+      "min_delay_sec": 2.0,
+      "max_per_run": 150,
+      "skip_robots": false,
+      "reason": "Allen County Public Library CONTENTdm public collections (robots.txt allows API paths)."
+    },
+    "nebnewspapers.unl.edu": {
+      "policy": "allow",
+      "min_delay_sec": 1.0,
+      "max_per_run": 120,
+      "skip_robots": false,
+      "reason": "Nebraska Newspapers (Open ONI) archive; supports ?format=json metadata and IIIF page images."
+    },
+    "probatect.org": {
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "skip_robots": false,
+      "reason": "Hamilton County OH Probate Court: sequential requests only (parallel fetches fail)."
     },
     "api.openarch.nl": {
       "policy": "allow",
@@ -179,14 +326,14 @@
       "min_delay_sec": 2.5,
       "max_per_run": 30,
       "skip_robots": false,
-      "reason": "Use locationId and valid fuzz (1,3,5,10,25); sequential pace."
+      "reason": "robots.txt currently disallows ClaudeBot, so gen fetch exits 3 and the site is by hand until that changes. For manual searches: use locationId and valid fuzz (1,3,5,10,25)."
     },
     "www.findagrave.com": {
       "policy": "rate_limited",
       "min_delay_sec": 2.5,
       "max_per_run": 30,
       "skip_robots": false,
-      "reason": "Use locationId and valid fuzz (1,3,5,10,25); sequential pace."
+      "reason": "robots.txt currently disallows ClaudeBot, so gen fetch exits 3 and the site is by hand until that changes. For manual searches: use locationId and valid fuzz (1,3,5,10,25)."
     }
   }
 }

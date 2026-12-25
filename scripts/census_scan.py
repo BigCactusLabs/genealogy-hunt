@@ -308,10 +308,15 @@ def crop_image(
     out_path: str | Path,
     *,
     enhance: bool = False,
+    allow_project_out: bool = False,
 ) -> dict[str, Any]:
     """Crop an image using normalized fractional coordinates (PIL with sips fallback)."""
     src = Path(image_path).expanduser()
-    out = _assert_outside_evidence_dirs(Path(out_path), "--out")
+    out = (
+        Path(out_path).expanduser().resolve()
+        if allow_project_out
+        else _assert_outside_evidence_dirs(Path(out_path), "--out")
+    )
     _verify_image_file(src)
     x0, y0, x1, y1 = region
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -680,7 +685,14 @@ def _cmd_fetch_leaves(args: argparse.Namespace) -> int:
         print(json.dumps({"status": "error", "reason": "--width must be >= 0"}, indent=2))
         return 2
 
-    ident = args.archive_org_id.strip()
+    raw_ident = args.archive_org_id or getattr(args, "item_id", None)
+    if not raw_ident:
+        print(json.dumps({"status": "error", "reason": "Provide archive_org_id (positional or via --item)."}, indent=2))
+        return 2
+    if args.archive_org_id and getattr(args, "item_id", None) and args.archive_org_id != args.item_id:
+        print(json.dumps({"status": "error", "reason": "Conflicting positional archive_org_id and --item values."}, indent=2))
+        return 2
+    ident = raw_ident.strip()
     safe_ident = archive_fetch._sanitize_name(ident)
     raw_out_dir = Path(args.out_dir).expanduser() if args.out_dir else (
         archive_fetch.default_cache_root() / archive_fetch._sanitize_name(args.project) / "derived" / "leaves" / safe_ident
@@ -786,7 +798,13 @@ def _cmd_fetch_leaves(args: argparse.Namespace) -> int:
 def _cmd_crop(args: argparse.Namespace) -> int:
     try:
         region = parse_region(args.region)
-        res = crop_image(args.image, region, args.out, enhance=args.enhance)
+        res = crop_image(
+            args.image,
+            region,
+            args.out,
+            enhance=args.enhance,
+            allow_project_out=bool(getattr(args, "allow_project_out", False)),
+        )
     except Exception as exc:
         print(json.dumps({"status": "error", "reason": str(exc)}, indent=2))
         return 2
@@ -874,7 +892,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_meta.set_defaults(func=_cmd_reel_meta)
 
     sp_leaves = sub.add_parser("fetch-leaves", help="Download census/Soundex leaves via archive_fetch with hard cap")
-    sp_leaves.add_argument("archive_org_id")
+    sp_leaves.add_argument("archive_org_id", nargs="?", default=None, help="Archive.org item identifier")
+    sp_leaves.add_argument("--item", dest="item_id", default=None, help="Alias for positional archive_org_id")
     sp_leaves.add_argument("--leaves", required=True, help="Range/list e.g. 100-120 or 100,105,110")
     sp_leaves.add_argument("--step", type=int, default=1)
     sp_leaves.add_argument(
@@ -902,6 +921,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_crop.add_argument("--region", required=True, help="x0,y0,x1,y1 in [0,1]")
     sp_crop.add_argument("--out", required=True)
     sp_crop.add_argument("--enhance", action="store_true", help="Apply contrast stretch + sharpen for faint ink")
+    sp_crop.add_argument(
+        "--allow-project-out",
+        action="store_true",
+        help="Lead opt-in: allow writing verified crop directly into project sources/ or evidence/",
+    )
     sp_crop.set_defaults(func=_cmd_crop)
 
     sp_montage = sub.add_parser("montage", help="Build a labeled contact-sheet montage across leaves")

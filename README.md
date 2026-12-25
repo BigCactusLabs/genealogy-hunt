@@ -13,7 +13,7 @@ Designed to be paired with the companion starter prompt at [bigcactuslabs.xyz/pr
 - **Tool-enforced archive access (`gen fetch`, `gen scan`, `gen policy`):** enforces `references/blocked-hosts.json`, `robots.txt`, per-host rate locks, per-run request budgets, and Archive.org census/Soundex leaf fetching, cropping, montages, and contrast-stretched strips.
 - **Local OCR/HTR guardrails (`gen ocr`):** requires `--hand print|script`, refuses directories and multi-page files in VLM mode, batches explicit crops (`--max-batch 20`), and keeps OCR misses reopenable as `outcome: "ocr_only"`.
 - **Deterministic outputs (`gen rebuild`):** runs `gen audit --check`, builds an interactive standalone `tree.html`, generates `genealogy.md`, `associates.md`, and `human-handoff.md`, updates `.gen/index.sqlite`, and exports GEDCOM 7.0 (`tree-ged7.ged`), GEDCOM 5.5.1 (`tree-551.ged`), and optional GEDZip (`--with-gdz`).
-- **Zero-ETL SQL (`gen query`):** queries `people`, `families`, `sources`, `claims`, `decisions`, `searches`, and `associates` via DuckDB (with SQLite fallback).
+- **Zero-ETL SQL (`gen query`):** queries `people_flat`, `sources_flat`, `people`, `families`, `sources`, `claims`, `decisions`, `searches`, and `associates` via DuckDB (with SQLite fallback and `--schema` inspection).
 
 ## Quick install
 
@@ -47,7 +47,7 @@ To start a session with a coding agent, copy the prompt from [bigcactuslabs.xyz/
 - **Optional:**
   - `Pillow` — enables `gen scan crop`, `montage`, `strips`, `--enhance`, and `info`.
   - `duckdb` — faster zero-ETL SQL in `gen query` (falls back to built-in SQLite automatically).
-  - `local-ocr` — bundled under [`local-ocr/`](local-ocr/README.md) for Apple Silicon macOS (Apple Vision fast print sweeps + MLX historical handwriting models `kurrent`, `heritage`, `chandra`); install with `~/.local/share/genealogy-hunt/local-ocr/install.sh`. Every other `gen` command works without it.
+  - `local-ocr` — bundled under [`local-ocr/`](local-ocr/README.md) for Apple Silicon macOS (Apple Vision fast print sweeps + MLX historical handwriting models `kurrent`, `heritage`, `chandra`); install with `~/.local/share/genealogy-hunt/local-ocr/install.sh`. Optional `tesseract` (`brew install tesseract`) provides a CPU print-OCR fallback (`gen ocr --hand print -m tesseract`) inside Seatbelt sandboxes. Every other `gen` command works without it.
   - `node` + `playwright-core` — optional browser smoke checks during test runs.
 
 ## CLI reference
@@ -55,28 +55,30 @@ To start a session with a coding agent, copy the prompt from [bigcactuslabs.xyz/
 ```text
 Inspection & querying
   gen status   [--root <dir>] [--project <slug>] [--json]
-  gen orient   [--root <dir>] [--project <slug>] [--max-gen N] [--json]
+  gen orient   [--root <dir>] [--project <slug>] [--max-gen N] [--max-incomplete N] [--branch P-XXXX|A-N] [--json]
   gen packets  [packet.json...] [--latest N] [--root <dir>] [--no-validate] [--json]
+  gen stage    <packet.json...> [--root <dir>] [--out-dir <dir> | --in-place] [--dry-run] [--force] [--json]
   gen scaffold <spec.json | -> [--root <dir>] [--overwrite] [--json]
   gen show     <ID...> [--root <dir>] [--json]
   gen find     <pattern> [--root <dir>] [--type ...] [--limit 30] [--json]
-  gen query    "<SQL>" [--root <dir>] [--engine auto|duckdb|sqlite] [--format json|table|csv]
+  gen query    ["<SQL>" | --schema] [--root <dir>] [--engine auto|duckdb|sqlite] [--format json|table|csv]
   gen doctor   [--root <dir>] [--json]
 
 Project lifecycle & packet ingestion
   gen init     --root <dir> [--project <slug>] --title <title> --proband <name> [--submitter <name>] [--force]
   gen validate <packet.json...> [--root <dir>] [--force] [--json]
-  gen apply    <packet.json...> [--root <dir>] [--dry-run] [--force] [--rebuild]
+  gen apply    <packet.json...> [--root <dir>] [--dry-run] [--force] [--rebuild] [--summary]
+  gen decide   --target <ID-or-edge> --ruling <r> --confidence <c> --rationale "<text>" [--root <dir>] [--rebuild]
   gen rebuild  [--root <dir>] [--clean] [--omit-living] [--out <dir>] [--no-export] [--with-gdz] [--json]
   gen audit    [--root <dir>] [--check] [--json]
   gen build    [--root <dir>] [--clean] [--out <dir>]
   gen export   [--root <dir>] [--format ged|ged7|ged551|gdz|all] [--clean] [--omit-living] [--out <dir>]
 
 Archive fetching, microfilm imaging & OCR
-  gen policy   <host-or-url...> [--json]
-  gen fetch    <url> --project <slug> --run-id <id> [--max-requests N] [--max-host-requests H]
+  gen policy   <host-or-url...> [--clear-cooldown] [--json]
+  gen fetch    <url> --project <slug> --run-id <id> [--max-requests N] [--max-host-requests H] [-o <file>]
   gen scan     reels|reel-meta|fetch-leaves|crop|montage|strips|info|soundex|dm-soundex
-  gen ocr      --hand print|script [-m fast|text|glm|kurrent|heritage|chandra] (--region ... | --pre-cropped)
+  gen ocr      --hand print|script [-m fast|text|glm|tesseract|kurrent|heritage|chandra] (--region ... | --pre-cropped)
   gen runs     [--project <slug>] [--run-id <id>] [--limit 20] [--json]
   gen cache    [status|clean] [--project <slug>] [--derived] [--older-than-days N] [--dry-run] [--json]
 ```

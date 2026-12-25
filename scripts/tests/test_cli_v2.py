@@ -13,6 +13,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
@@ -536,7 +537,14 @@ class CliV2Tests(unittest.TestCase):
             run_doc = json.loads(Path(scaf["run_paths"][0]).read_text(encoding="utf-8"))
             self.assertFalse(run_doc["require_worktree"])
             self.assertEqual(run_doc["model"], "claude-sonnet-5-6")
-            self.assertEqual(run_doc["additional_dirs"], [str(self.root.resolve())])
+            self.assertEqual(
+                run_doc["additional_dirs"],
+                [str(self.root.resolve()), str(SCRIPTS_DIR.parent.resolve())],
+            )
+            brief_txt = Path(scaf["brief_paths"][0]).read_text(encoding="utf-8")
+            self.assertIn(str(SCRIPTS_DIR.parent.resolve()), brief_txt)
+            self.assertIn("staged_files", brief_txt)
+            self.assertIn("supersedes", brief_txt)
 
             bad_spec = Path(self.tmp.name) / "bad.spec.json"
             bad_spec.write_text(
@@ -545,6 +553,172 @@ class CliV2Tests(unittest.TestCase):
             )
             rc_bad = gen.main(["scaffold", str(bad_spec), "--root", str(self.root), "--overwrite"])
             self.assertEqual(rc_bad, 2)
+
+    def test_stage_decide_orient_filters_query_schema_and_policy_clear(self) -> None:
+        # 1. gen stage copies verified JPEG from cache -> sources/, rewrites crop_path, validates
+        min_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+        crop_src = Path(self.tmp.name) / "derived" / "crop_1900.jpg"
+        crop_src.parent.mkdir(parents=True, exist_ok=True)
+        crop_src.write_bytes(min_jpg)
+
+        raw_pkt = Path(self.tmp.name) / "w2-stage.packet.json"
+        raw_pkt.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "worker_id": "w2-stage",
+                "created_at": "2026-12-24T12:00:00Z",
+                "new_sources": [
+                    {
+                        "temp_id": "$s1",
+                        "title": "1900 Staged Census",
+                        "source_class": "original",
+                        "info_class": "primary",
+                        "read_method": "image",
+                        "mentions_living": False,
+                        "files": [],
+                        "staged_files": [
+                            {
+                                "src": str(crop_src),
+                                "target_relpath": "sources/census/1900-staged-crop.jpg",
+                                "mentions_living": False,
+                                "person_ids": ["P-0002"],
+                            }
+                        ],
+                    }
+                ],
+                "claims": [
+                    {
+                        "temp_id": "$c1",
+                        "source_id": "$s1",
+                        "persona_name": "Harold Tester",
+                        "person_id": "P-0002",
+                        "field": "birth_year",
+                        "value": "1900",
+                        "quote": "b. 1900",
+                        "read_method": "image",
+                        "crop_path": str(crop_src),
+                    }
+                ],
+                "searches": [
+                    {
+                        "target_ids": ["P-0002"],
+                        "repository": "NARA",
+                        "host": "archive.org",
+                        "collection": "1900 Census Reel A",
+                        "method": "image_eye",
+                        "outcome": "incomplete",
+                        "resume_cursor": "leaf n0101",
+                    },
+                    {
+                        "target_ids": ["P-0002"],
+                        "repository": "NARA",
+                        "host": "archive.org",
+                        "collection": "1900 Census Reel B",
+                        "method": "image_eye",
+                        "outcome": "incomplete",
+                        "resume_cursor": "leaf n0201",
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        buf_st = io.StringIO()
+        with redirect_stdout(buf_st):
+            rc_st = gen.main(["stage", str(raw_pkt), "--root", str(self.root), "--json"])
+        self.assertEqual(rc_st, 0, buf_st.getvalue())
+        stage_res = json.loads(buf_st.getvalue())
+        self.assertEqual(stage_res["files_staged"], 1)
+        self.assertEqual(stage_res["crop_paths_rewritten"], 1)
+        staged_pkt_path = Path(stage_res["packets"][0]["staged_packet"])
+        self.assertTrue((self.root / "sources" / "census" / "1900-staged-crop.jpg").is_file())
+        staged_doc = json.loads(staged_pkt_path.read_text(encoding="utf-8"))
+        self.assertNotIn("staged_files", staged_doc["new_sources"][0])
+        self.assertEqual(staged_doc["new_sources"][0]["files"][0]["path"], "sources/census/1900-staged-crop.jpg")
+        self.assertEqual(staged_doc["claims"][0]["crop_path"], "sources/census/1900-staged-crop.jpg")
+
+        # 2. gen apply --summary applies staged packet; re-apply fails closed exit 2
+        buf_app = io.StringIO()
+        with redirect_stdout(buf_app):
+            rc_app = gen.main(["apply", str(staged_pkt_path), "--root", str(self.root), "--summary"])
+        self.assertEqual(rc_app, 0)
+        self.assertIn("Applied 1 packet(s):", buf_app.getvalue())
+
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            rc_dup = gen.main(["apply", str(staged_pkt_path), "--root", str(self.root)])
+        self.assertEqual(rc_dup, 2)
+        self.assertIn("already applied", err_buf.getvalue().lower())
+
+        # 3. gen orient --max-incomplete 1 and structured supersedes filtering + --branch
+        buf_o1 = io.StringIO()
+        with redirect_stdout(buf_o1):
+            rc_o1 = gen.main(["orient", "--root", str(self.root), "--max-incomplete", "1", "--json"])
+        self.assertEqual(rc_o1, 0)
+        o1 = json.loads(buf_o1.getvalue())
+        self.assertEqual(o1["actionable_incomplete_total"], 3)
+        self.assertEqual(len(o1["actionable_incomplete"]), 1)
+
+        first_qid = o1["actionable_incomplete"][0]["id"]
+        sup_pkt = Path(self.tmp.name) / "w3-sup.packet.json"
+        sup_pkt.write_text(
+            json.dumps({
+                "schema_version": 1,
+                "worker_id": "w3-sup",
+                "searches": [{
+                    "target_ids": ["P-0002"],
+                    "repository": "NARA",
+                    "host": "archive.org",
+                    "collection": "1900 Census Followup",
+                    "method": "image_eye",
+                    "outcome": "found",
+                    "supersedes": [first_qid],
+                }],
+            }),
+            encoding="utf-8",
+        )
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(gen.main(["apply", str(sup_pkt), "--root", str(self.root)]), 0)
+        buf_o2 = io.StringIO()
+        with redirect_stdout(buf_o2):
+            rc_o2 = gen.main(["orient", "--root", str(self.root), "--branch", "P-0002", "--json"])
+        self.assertEqual(rc_o2, 0)
+        o2 = json.loads(buf_o2.getvalue())
+        self.assertEqual(o2["branch"], "P-0002")
+        self.assertEqual(o2["actionable_incomplete_total"], 2)
+        self.assertNotIn(first_qid, [r["id"] for r in o2["actionable_incomplete"]])
+
+        # 4. gen decide updates decision ledger cleanly
+        buf_dec = io.StringIO()
+        with redirect_stdout(buf_dec):
+            rc_dec = gen.main([
+                "decide", "--root", str(self.root),
+                "--target", "P-0002",
+                "--ruling", "accept",
+                "--confidence", "confirmed",
+                "--rationale", "Verified identity from 1900 census.",
+                "--json",
+            ])
+        self.assertEqual(rc_dec, 0)
+        self.assertTrue(json.loads(buf_dec.getvalue())["decision_id"].startswith("D-"))
+
+        # 5. gen query --schema and people_flat
+        buf_q = io.StringIO()
+        with redirect_stdout(buf_q):
+            rc_q = gen.main(["query", "--schema", "--root", str(self.root), "--format", "json"])
+        self.assertEqual(rc_q, 0)
+        q_sch = json.loads(buf_q.getvalue())
+        self.assertIn("people_flat", q_sch)
+
+        # 6. gen policy --clear-cooldown clears active cooldown
+        tmp_cache = Path(self.tmp.name) / "pol_cache"
+        archive_fetch._set_host_cooldown("demo.example.test", 3600, "http_403", tmp_cache)
+        with mock.patch.object(archive_fetch, "default_cache_root", return_value=tmp_cache):
+            buf_clr = io.StringIO()
+            with redirect_stdout(buf_clr):
+                rc_clr = gen.main(["policy", "demo.example.test", "--clear-cooldown", "--json"])
+            self.assertEqual(rc_clr, 0)
+            clr_res = json.loads(buf_clr.getvalue())
+            self.assertTrue(clr_res["results"][0]["cleared"])
 
 
 if __name__ == "__main__":

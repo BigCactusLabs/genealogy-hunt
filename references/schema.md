@@ -178,7 +178,7 @@ External scratch & download cache lives outside every repo at:
 - **`data/decisions.jsonl`** (identity & link adjudications):
   `id` (`D-0001`), `target` (`P-xxxx` | `F-xxxx` | `edge:P-xxxx->F-yyyy`), `ruling` (`accept|reject|tentative|merge|split`), `confidence` (`confirmed|probable|candidate`), `supporting_claims`, `conflicting_claims`, `supersedes` (nullable), `rationale`, `decided_by` (`lead|human`), `decided_at`.
 - **`data/searches.jsonl`** (negative-search, block, and resume ledger):
-  `id` (`Q-0001`), `target_ids`, `repository`, `host`, `collection`, `query`, `method` (`api|image_eye|vlm_kurrent|vlm_heritage|vlm_chandra|vlm_glm|fast_ocr|pdf_text|index|browser|manual`), `model_version`, `coverage`, `outcome` (`found|none|blocked|ocr_only|incomplete|human_only`), `resume_cursor` (nullable), `reopen_if` (nullable), `notes`, `recorded_at`.
+  `id` (`Q-0001`), `target_ids` (deceased persons only — living target IDs are rejected on apply), `repository`, `host`, `collection`, `query`, `method` (`api|image_eye|vlm_kurrent|vlm_heritage|vlm_chandra|vlm_glm|fast_ocr|pdf_text|index|browser|manual`), `model_version`, `coverage`, `outcome` (`found|none|blocked|ocr_only|incomplete|human_only`), `resume_cursor` (required non-empty string when `outcome` is `"blocked"` or `"incomplete"`), `supersedes` (optional list of prior `Q-XXXX` IDs closed or continued by this row — suppressed from `gen orient` and `human-handoff.md`), `reopen_if` (nullable), `notes`, `recorded_at`.
 - **`data/associates.jsonl`** (FAN-club ledger):
   `id` (`AS-0001`), `associate_name`, `category` (`neighbor|witness|informant|burial_lot|military|community|other`), `event_context`, `location`, `person_ids`, `branch`, `relationship_status`, `source_ids`, `mentions_living`.
 
@@ -194,7 +194,23 @@ Research workers NEVER mutate `data/` directly. They emit a single validated JSO
   "worker_id": "w1-census",
   "created_at": "2026-12-23T18:00:00Z",
   "new_sources": [
-    {"temp_id": "$s1", "title": "...", "source_class": "original", "info_class": "primary", "read_method": "image", "mentions_living": false, "files": []}
+    {
+      "temp_id": "$s1",
+      "title": "...",
+      "source_class": "original",
+      "info_class": "primary",
+      "read_method": "image",
+      "mentions_living": false,
+      "files": [],
+      "staged_files": [
+        {
+          "src": "~/.cache/genealogy/<slug>/derived/w1/crop.jpg",
+          "target_relpath": "sources/census/1900-example.jpg",
+          "mentions_living": false,
+          "person_ids": ["P-0010", "$p1"]
+        }
+      ]
+    }
   ],
   "new_people": [
     {"temp_id": "$p1", "name": {"full": "John Example"}, "sex": "M", "living": false, "status": "partial", "confidence": "medium"}
@@ -212,9 +228,14 @@ Research workers NEVER mutate `data/` directly. They emit a single validated JSO
     {"temp_id": "$d1", "target": "edge:P-0010->$f1", "ruling": "tentative", "confidence": "probable", "supporting_claims": ["$c1"], "conflicting_claims": [], "rationale": "..."}
   ],
   "searches": [
-    {"target_ids": ["P-0010"], "repository": "NARA T623", "host": "archive.org", "collection": "1900 US Census", "query": "ED 25", "method": "image_eye", "coverage": "leaves n540-n560", "outcome": "found"}
+    {"target_ids": ["P-0010"], "repository": "NARA T623", "host": "archive.org", "collection": "1900 US Census", "query": "ED 25", "method": "image_eye", "coverage": "leaves n540-n560", "outcome": "found", "supersedes": ["Q-0012"]}
   ],
   "associates": [],
   "merges": []
 }
 ```
+
+### Packet Convenience & Safety Notes
+- **`new_sources[].staged_files` (optional, packet-only):** Workers keep `files: []` and may declare `staged_files[]` (`src`, `target_relpath` under `sources/` or `evidence/`, `mentions_living`, `person_ids`). After visual review, the Lead runs `gen stage <packet.json> --root <proj>` to verify magic bytes, copy files into `sources/` or `evidence/`, move entries into `files[]`, and rewrite matching `claims[].crop_path` paths automatically before `gen apply`.
+- **`person_updates[].update_parent_families`:** Alias for `add_parent_families` that upserts confidence/pedigree/decision_id on an existing parent-family link and reciprocally updates `families/F-XXXX.json`. For standalone Lead rulings without writing a packet, use `gen decide`.
+- **Apply atomicity & idempotency:** `gen apply` validates all packets in a single transaction (enforcing local file existence, deceased-only search targets, and non-empty `resume_cursor` for `blocked`/`incomplete` before any disk write) and records canonical SHA-256 digests in `.gen/applied-packets.jsonl` so duplicate re-applies fail closed (exit 2) unless `--force` is passed.

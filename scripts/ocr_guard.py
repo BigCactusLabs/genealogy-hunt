@@ -52,13 +52,14 @@ VALID_IMAGE_OR_PDF = {"jpg", "png", "gif", "webp", "tif", "bmp", "pdf"}
 SUPPORTED_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp", ".gif", ".pdf"}
 
 SCRIPT_ALLOWED_MODELS = frozenset({"kurrent", "heritage", "chandra"})
-PRINT_ALLOWED_MODELS = frozenset({"fast", "vision", "text", "glm"})
+PRINT_ALLOWED_MODELS = frozenset({"fast", "vision", "text", "glm", "tesseract"})
 VLM_MODELS = frozenset({"kurrent", "heritage", "chandra", "glm", "lighton"})
 
 MODEL_VERSIONS = {
     "fast": "apple-vision-neural-engine",
     "vision": "apple-vision-neural-engine",
     "text": "pdftotext-layout",
+    "tesseract": "tesseract-ocr",
     "kurrent": "b-straub/LightOnOCR-3-1B-Historic-German-Handwriting",
     "heritage": "yale-cultural-heritage/LightOnOCR-3-4B-cultural-heritage-eng",
     "chandra": "mlx-community/chandra-ocr-2-oQ8",
@@ -69,6 +70,7 @@ SCHEMA_METHODS = {
     "fast": "fast_ocr",
     "vision": "fast_ocr",
     "text": "pdf_text",
+    "tesseract": "fast_ocr",
     "kurrent": "vlm_kurrent",
     "heritage": "vlm_heritage",
     "chandra": "vlm_chandra",
@@ -321,69 +323,132 @@ def run_ocr(
                         "exit_code": 2,
                     }
 
-    ocr_bin = resolve_local_ocr_bin(local_ocr_bin)
-    if not Path(ocr_bin).exists() and runner is None:
-        return {
-            "status": "error",
-            "reason": f"local-ocr binary not found at {ocr_bin}.",
-            "exit_code": 1,
-        }
-
-    if chosen in ("fast", "vision"):
-        cmd = [ocr_bin, "fast", "--hand", "print"]
-        if grep:
-            cmd.extend(["--grep", grep])
-        if resolved_crop_dir is not None:
-            resolved_crop_dir.mkdir(parents=True, exist_ok=True)
-            cmd.extend(["--crop", str(resolved_crop_dir)])
-        if dpi is not None:
-            cmd.extend(["--dpi", str(dpi)])
-        if as_json:
-            cmd.append("--json")
-        cmd.extend(str(f) for f in files)
-    elif chosen == "text":
-        cmd = [ocr_bin, "text", *(str(f) for f in files)]
-    else:
-        cmd = [ocr_bin, "vlm", "-m", chosen]
-        if region:
-            cmd.extend(["--region", region])
-        if tiles:
-            cmd.extend(["--tiles", tiles])
-        if grep:
-            cmd.extend(["--grep", grep])
-        if dpi is not None:
-            cmd.extend(["--dpi", str(dpi)])
-        if max_tokens is not None:
-            cmd.extend(["--max-tokens", str(max_tokens)])
-        if max_dim is not None:
-            cmd.extend(["--max-dim", str(max_dim)])
-        if repetition_penalty is not None:
-            cmd.extend(["--repetition-penalty", str(repetition_penalty)])
-        cmd.extend(str(f) for f in files)
-
     exec_fn = runner or subprocess.run
-    proc = exec_fn(cmd, capture_output=True, text=True, check=False)
-
     schema_method = SCHEMA_METHODS[chosen]
     model_version = MODEL_VERSIONS[chosen]
-    redacted_stdout, ssn_count = archive_fetch.redact_ssns(proc.stdout or "")
-    redacted_stderr, _ = archive_fetch.redact_ssns(proc.stderr or "")
 
-    # Never write output files on failed local-ocr execution.
-    if proc.returncode != 0:
-        return {
-            "status": "error",
-            "hand": hand,
-            "method": schema_method,
-            "model": chosen,
-            "model_version": model_version,
-            "command": cmd,
-            "output_path": None,
-            "ssn_redacted": ssn_count,
-            "stderr_tail": redacted_stderr[-1000:],
-            "ocr_only_warning": True,
-            "exit_code": int(proc.returncode),
-        }
+    if chosen == "tesseract":
+        for target_f in files:
+            if target_f.read_bytes()[:5] == b"%PDF-":
+                return {
+                    "status": "refused",
+                    "hand": hand,
+                    "model": chosen,
+                    "file": str(target_f),
+                    "reason": f"tesseract model requires raster images (PNG/JPG/TIFF), not PDF ({target_f.name}); use -m text for text-layer PDFs or render a page image first.",
+                    "exit_code": 2,
+                }
+        tess_bin = shutil.which("tesseract")
+        if not tess_bin and runner is None:
+            return {
+                "status": "error",
+                "hand": hand,
+                "model": chosen,
+                "reason": "tesseract binary not found on PATH (install with `brew install tesseract`).",
+                "exit_code": 1,
+            }
+        tess_exe = tess_bin or "tesseract"
+        parts: list[str] = []
+        stderr_parts: list[str] = []
+        last_cmd: list[str] = []
+        for target_f in files:
+            last_cmd = [tess_exe, str(target_f), "stdout", "--psm", "3"]
+            proc = exec_fn(last_cmd, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                redacted_stderr, _ = archive_fetch.redact_ssns(proc.stderr or "")
+                return {
+                    "status": "error",
+                    "hand": hand,
+                    "method": schema_method,
+                    "model": chosen,
+                    "model_version": model_version,
+                    "command": last_cmd,
+                    "output_path": None,
+                    "stderr_tail": redacted_stderr[-1000:],
+                    "ocr_only_warning": True,
+                    "exit_code": int(proc.returncode),
+                }
+            text_out = proc.stdout or ""
+            if len(files) > 1:
+                parts.append(f"=== {target_f.name} ===\n{text_out.strip()}")
+            else:
+                parts.append(text_out)
+            if proc.stderr:
+                stderr_parts.append(proc.stderr)
+        combined_stdout = "\n\n".join(parts)
+        if grep:
+            rx = re.compile(grep, re.IGNORECASE)
+            combined_stdout = "\n".join(ln for ln in combined_stdout.splitlines() if rx.search(ln))
+        redacted_stdout, ssn_count = archive_fetch.redact_ssns(combined_stdout)
+        proc = subprocess.CompletedProcess(last_cmd, 0, stdout=combined_stdout, stderr="\n".join(stderr_parts))
+        cmd = last_cmd
+    else:
+        ocr_bin = resolve_local_ocr_bin(local_ocr_bin)
+        if not Path(ocr_bin).exists() and runner is None:
+            return {
+                "status": "error",
+                "reason": f"local-ocr binary not found at {ocr_bin}.",
+                "exit_code": 1,
+            }
+
+        if chosen in ("fast", "vision"):
+            cmd = [ocr_bin, "fast", "--hand", "print"]
+            if grep:
+                cmd.extend(["--grep", grep])
+            if resolved_crop_dir is not None:
+                resolved_crop_dir.mkdir(parents=True, exist_ok=True)
+                cmd.extend(["--crop", str(resolved_crop_dir)])
+            if dpi is not None:
+                cmd.extend(["--dpi", str(dpi)])
+            if as_json:
+                cmd.append("--json")
+            cmd.extend(str(f) for f in files)
+        elif chosen == "text":
+            cmd = [ocr_bin, "text", *(str(f) for f in files)]
+        else:
+            cmd = [ocr_bin, "vlm", "-m", chosen]
+            if region:
+                cmd.extend(["--region", region])
+            if tiles:
+                cmd.extend(["--tiles", tiles])
+            if grep:
+                cmd.extend(["--grep", grep])
+            if dpi is not None:
+                cmd.extend(["--dpi", str(dpi)])
+            if max_tokens is not None:
+                cmd.extend(["--max-tokens", str(max_tokens)])
+            if max_dim is not None:
+                cmd.extend(["--max-dim", str(max_dim)])
+            if repetition_penalty is not None:
+                cmd.extend(["--repetition-penalty", str(repetition_penalty)])
+            cmd.extend(str(f) for f in files)
+
+        proc = exec_fn(cmd, capture_output=True, text=True, check=False)
+        redacted_stdout, ssn_count = archive_fetch.redact_ssns(proc.stdout or "")
+        redacted_stderr, _ = archive_fetch.redact_ssns(proc.stderr or "")
+
+        # Never write output files on failed local-ocr execution.
+        if proc.returncode != 0:
+            err_payload: dict[str, Any] = {
+                "status": "error",
+                "hand": hand,
+                "method": schema_method,
+                "model": chosen,
+                "model_version": model_version,
+                "command": cmd,
+                "output_path": None,
+                "ssn_redacted": ssn_count,
+                "stderr_tail": redacted_stderr[-1000:],
+                "ocr_only_warning": True,
+                "exit_code": int(proc.returncode),
+            }
+            if is_vlm and re.search(r"No Metal device available|metal::load_device", redacted_stderr, re.I):
+                err_payload["error_code"] = "sandbox_no_metal"
+                err_payload["hint"] = (
+                    "MLX Metal GPU is blocked inside the Seatbelt worker sandbox. "
+                    "Defer cursive/VLM HTR to the Lead outside Seatbelt, or use `--hand print -m tesseract` for printed text."
+                )
+            return err_payload
 
     sig_src = "|".join([hand, chosen, region or "", str(pre_cropped), tiles or "", grep or "", *(str(f) for f in files)])
     sig8 = hashlib.sha256(sig_src.encode("utf-8")).hexdigest()[:8]
@@ -392,7 +457,7 @@ def run_ocr(
     save_path = resolved_out if resolved_out is not None else (ocr_dir / f"{stem}{batch_tag}-{chosen}-{sig8}.txt")
     _atomic_write_text(save_path, redacted_stdout)
 
-    return {
+    result_payload: dict[str, Any] = {
         "status": "ok",
         "hand": hand,
         "method": schema_method,
@@ -412,13 +477,26 @@ def run_ocr(
         "warning": "OCR/HTR output is a locator/draft ONLY — NOT Direct evidence until visually verified on a tight crop of the original image.",
         "exit_code": 0,
     }
+    if chosen in ("fast", "vision") and not grep and not as_json:
+        body_lines = [
+            ln.strip()
+            for ln in redacted_stdout.splitlines()
+            if ln.strip() and not (ln.strip().startswith("===") and ln.strip().endswith("==="))
+        ]
+        if not body_lines:
+            result_payload["warning_code"] = "sandbox_vision_empty"
+            result_payload["hint"] = (
+                "Apple Vision returned 0 characters (common inside Seatbelt sandboxes where Vision services are restricted). "
+                "Retry with `--hand print -m tesseract` or run outside Seatbelt."
+            )
+    return result_payload
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Guardrail wrapper around local-ocr")
     p.add_argument("inputs", nargs="+", help="Image or PDF paths (in VLM mode: explicit files up to --max-batch, no directories)")
     p.add_argument("--hand", required=True, choices=("print", "script"), help="Mandatory material type: print or script")
-    p.add_argument("-m", "--model", default=None, help="OCR/HTR model (print: fast|text|glm; script: kurrent|heritage|chandra)")
+    p.add_argument("-m", "--model", default=None, help="OCR/HTR model (print: fast|text|glm|tesseract; script: kurrent|heritage|chandra)")
     p.add_argument("--project", default="default", help="Project slug for ~/.cache/genealogy/<project>/derived/ocr/")
     p.add_argument("--region", default=None, help="Normalized crop x0,y0,x1,y1 (required for --hand script unless --pre-cropped)")
     p.add_argument("--pre-cropped", action="store_true", help="Confirm input is already tightly cropped (required for --hand script without --region)")

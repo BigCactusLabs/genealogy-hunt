@@ -32,6 +32,12 @@ ID_PREFIX_NUM_RE = re.compile(r"^([A-Z]+)-(\d+)$")
 
 def atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return
+        except OSError:
+            pass
     tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
     try:
         with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
@@ -731,6 +737,48 @@ def _build_sqlite_at(store: GenealogyStore, tmp_path: Path) -> None:
                 ),
             )
 
+        conn.execute(
+            """
+            CREATE VIEW IF NOT EXISTS people_flat AS
+            SELECT
+                p.id,
+                p.ahnentafel,
+                p.merged_into,
+                p.full_name,
+                p.given_name AS given,
+                p.surname,
+                p.maiden_name AS maiden,
+                p.sex,
+                p.living,
+                p.status,
+                p.confidence,
+                p.birth_year,
+                p.death_year,
+                json_array_length(coalesce(json_extract(p.json, '$.source_ids'), '[]')) AS source_count,
+                json_array_length(coalesce(json_extract(p.json, '$.parent_families'), '[]')) AS parent_family_count,
+                p.warm_with,
+                p.profile_path
+            FROM people p
+            """
+        )
+        conn.execute(
+            """
+            CREATE VIEW IF NOT EXISTS sources_flat AS
+            SELECT
+                s.id,
+                s.title,
+                s.source_class,
+                s.info_class,
+                s.read_method,
+                s.repository,
+                s.url,
+                s.year,
+                s.census_year,
+                s.mentions_living,
+                (SELECT COUNT(*) FROM source_files sf WHERE sf.source_id = s.id) AS file_count
+            FROM sources s
+            """
+        )
         conn.commit()
     except Exception:
         conn.close()
@@ -781,6 +829,30 @@ def _find_duckdb_bin() -> str | None:
 
 def _sql_quote(path: Path | str) -> str:
     return "'" + str(path).replace("'", "''") + "'"
+
+
+def _scan_json_dir_keys(files: list[Path]) -> tuple[set[str], set[str], set[str]]:
+    """Inspect top-level, name-struct, and event-struct keys actually present across JSON files."""
+    top_keys: set[str] = set()
+    name_keys: set[str] = set()
+    event_keys: set[str] = set()
+    for fp in files:
+        try:
+            obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        top_keys.update(obj.keys())
+        nm = obj.get("name")
+        if isinstance(nm, dict):
+            name_keys.update(nm.keys())
+        evs = obj.get("events")
+        if isinstance(evs, list):
+            for ev in evs:
+                if isinstance(ev, dict):
+                    event_keys.update(ev.keys())
+    return top_keys, name_keys, event_keys
 
 
 def _build_duckdb_views_sql(root: Path) -> str:
@@ -861,12 +933,163 @@ def _build_duckdb_views_sql(root: Path) -> str:
         else:
             stmts.append(f"CREATE VIEW {view_name} AS {empty_sql};")
 
+    # Flattened convenience views so ad-hoc SQL can reference full_name, surname,
+    # birth_year, death_year, and counts directly without nested struct/list boilerplate.
+    # Inspect present keys first so optional fields never trigger DuckDB Binder Errors.
+    people_files = sorted((data_dir / "people").glob("P-*.json")) if (data_dir / "people").exists() else []
+    if people_files:
+        p_top, p_name, p_ev = _scan_json_dir_keys(people_files)
+
+        def _pcol(col: str, cast_type: str) -> str:
+            return col if col in p_top else f"CAST(NULL AS {cast_type}) AS {col}"
+
+        def _ncol(key: str, alias: str) -> str:
+            if "name" in p_top and key in p_name:
+                qkey = f'"{key}"' if key == "full" else key
+                return f"name.{qkey} AS {alias}"
+            return f"CAST(NULL AS VARCHAR) AS {alias}"
+
+        if "events" in p_top and "type" in p_ev and "year" in p_ev:
+            birth_expr = (
+                "list_min(list_transform("
+                "list_filter(coalesce(events, []), lambda e: e.type IN ('BIRT','CHR','BAPM') AND e.year IS NOT NULL), "
+                "lambda e: e.year)) AS birth_year"
+            )
+            death_expr = (
+                "list_min(list_transform("
+                "list_filter(coalesce(events, []), lambda e: e.type IN ('DEAT','BURI') AND e.year IS NOT NULL), "
+                "lambda e: e.year)) AS death_year"
+            )
+        else:
+            birth_expr = "CAST(NULL AS BIGINT) AS birth_year"
+            death_expr = "CAST(NULL AS BIGINT) AS death_year"
+
+        src_cnt = "len(coalesce(source_ids, []))" if "source_ids" in p_top else "CAST(0 AS BIGINT)"
+        pf_cnt = "len(coalesce(parent_families, []))" if "parent_families" in p_top else "CAST(0 AS BIGINT)"
+
+        stmts.append(
+            "CREATE VIEW people_flat AS SELECT "
+            f"{_pcol('id', 'VARCHAR')}, {_pcol('ahnentafel', 'BIGINT')}, {_pcol('merged_into', 'VARCHAR')}, "
+            f"{_ncol('full', 'full_name')}, {_ncol('given', 'given')}, {_ncol('surname', 'surname')}, {_ncol('maiden', 'maiden')}, "
+            f"{_pcol('sex', 'VARCHAR')}, {_pcol('living', 'BOOLEAN')}, {_pcol('status', 'VARCHAR')}, {_pcol('confidence', 'VARCHAR')}, "
+            f"{birth_expr}, {death_expr}, "
+            f"{src_cnt} AS source_count, {pf_cnt} AS parent_family_count, "
+            f"{_pcol('warm_with', 'VARCHAR')}, {_pcol('profile_path', 'VARCHAR')} "
+            "FROM people;"
+        )
+    else:
+        stmts.append(
+            "CREATE VIEW people_flat AS SELECT "
+            "CAST(NULL AS VARCHAR) AS id, CAST(NULL AS BIGINT) AS ahnentafel, CAST(NULL AS VARCHAR) AS merged_into, "
+            "CAST(NULL AS VARCHAR) AS full_name, CAST(NULL AS VARCHAR) AS given, CAST(NULL AS VARCHAR) AS surname, "
+            "CAST(NULL AS VARCHAR) AS maiden, CAST(NULL AS VARCHAR) AS sex, CAST(NULL AS BOOLEAN) AS living, "
+            "CAST(NULL AS VARCHAR) AS status, CAST(NULL AS VARCHAR) AS confidence, "
+            "CAST(NULL AS BIGINT) AS birth_year, CAST(NULL AS BIGINT) AS death_year, "
+            "CAST(NULL AS BIGINT) AS source_count, CAST(NULL AS BIGINT) AS parent_family_count, "
+            "CAST(NULL AS VARCHAR) AS warm_with, CAST(NULL AS VARCHAR) AS profile_path WHERE FALSE;"
+        )
+
+    source_files = sorted((data_dir / "sources").glob("S-*.json")) if (data_dir / "sources").exists() else []
+    if source_files:
+        s_top, _, _ = _scan_json_dir_keys(source_files)
+
+        def _scol(col: str, cast_type: str) -> str:
+            return col if col in s_top else f"CAST(NULL AS {cast_type}) AS {col}"
+
+        f_cnt = "len(coalesce(files, []))" if "files" in s_top else "CAST(0 AS BIGINT)"
+        stmts.append(
+            "CREATE VIEW sources_flat AS SELECT "
+            f"{_scol('id', 'VARCHAR')}, {_scol('title', 'VARCHAR')}, {_scol('source_class', 'VARCHAR')}, "
+            f"{_scol('info_class', 'VARCHAR')}, {_scol('read_method', 'VARCHAR')}, {_scol('repository', 'VARCHAR')}, "
+            f"{_scol('url', 'VARCHAR')}, {_scol('year', 'BIGINT')}, {_scol('census_year', 'BIGINT')}, "
+            f"{_scol('mentions_living', 'VARCHAR')}, {f_cnt} AS file_count "
+            "FROM sources;"
+        )
+    else:
+        stmts.append(
+            "CREATE VIEW sources_flat AS SELECT "
+            "CAST(NULL AS VARCHAR) AS id, CAST(NULL AS VARCHAR) AS title, CAST(NULL AS VARCHAR) AS source_class, "
+            "CAST(NULL AS VARCHAR) AS info_class, CAST(NULL AS VARCHAR) AS read_method, "
+            "CAST(NULL AS VARCHAR) AS repository, CAST(NULL AS VARCHAR) AS url, "
+            "CAST(NULL AS BIGINT) AS year, CAST(NULL AS BIGINT) AS census_year, "
+            "CAST(NULL AS VARCHAR) AS mentions_living, CAST(NULL AS BIGINT) AS file_count WHERE FALSE;"
+        )
+
     return "\n".join(stmts) + "\n"
+
+
+def _has_multiple_sql_statements(sql: str) -> bool:
+    """Detect >1 semicolon-separated SQL statements outside single/double quotes."""
+    in_single = False
+    in_double = False
+    stmts = 0
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'" and not in_double:
+            if in_single and i + 1 < n and sql[i + 1] == "'":
+                buf.append("''")
+                i += 2
+                continue
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif ch == ";" and not in_single and not in_double:
+            if "".join(buf).strip():
+                stmts += 1
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    if "".join(buf).strip():
+        stmts += 1
+    return stmts > 1
+
+
+def describe_query_schema(root: Path | str, engine: str = "auto") -> dict[str, list[dict[str, Any]]]:
+    """Return column schemas for all registered query views."""
+    views = ("people_flat", "sources_flat", "people", "families", "sources", "claims", "decisions", "searches", "associates")
+    root_path = Path(root).resolve()
+    duckdb_bin = _find_duckdb_bin() if engine in ("auto", "duckdb") else None
+    out: dict[str, list[dict[str, Any]]] = {}
+    if duckdb_bin:
+        for v in views:
+            rows = run_duckdb_query(root_path, f"DESCRIBE {v}", engine="duckdb")
+            out[v] = [{"column": r.get("column_name"), "type": r.get("column_type")} for r in rows]
+        return out
+    sqlite_tables = (
+        "people_flat",
+        "sources_flat",
+        "people",
+        "families",
+        "family_partners",
+        "family_children",
+        "sources",
+        "source_files",
+        "events",
+        "claims",
+        "decisions",
+        "searches",
+        "associates",
+    )
+    for t in sqlite_tables:
+        rows = run_duckdb_query(root_path, f"PRAGMA table_info({t})", engine="sqlite")
+        out[t] = [{"column": r.get("name"), "type": r.get("type")} for r in rows]
+    return out
 
 
 def run_duckdb_query(root: Path | str, sql: str, engine: str = "auto") -> list[dict[str, Any]]:
     """Run an ad-hoc SQL query over `data/` using DuckDB (default) or fresh SQLite fallback."""
     root_path = Path(root).resolve()
+    if _has_multiple_sql_statements(sql):
+        raise ValueError(
+            "Multiple SQL statements are not supported in a single `gen query` call; "
+            "run one statement per call (or use `gen query --schema` to inspect all views)."
+        )
     duckdb_bin = _find_duckdb_bin() if engine in ("auto", "duckdb") else None
 
     if engine == "duckdb" and not duckdb_bin:

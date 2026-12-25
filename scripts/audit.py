@@ -664,8 +664,31 @@ def _analyze_people_and_census(
     }
 
 
+INVARIANT_CONFLICT_FIELD_RE = re.compile(
+    r"^(?:(?:birth|death)_?(?:year|date)|(?:birth|death|burial)_?(?:place|location)|"
+    r"sex|maiden_?name|father(?:_name|_birthplace)?|mother(?:_name|_maiden_?name|_birthplace)?)$"
+)
+PLACE_CONFLICT_FIELD_RE = re.compile(r"(?:place|location)$")
+
+
+def _normalize_conflict_value(field: str, raw_val: str) -> str:
+    norm = re.sub(r"\s+", " ", raw_val).strip().lower()
+    if PLACE_CONFLICT_FIELD_RE.search(field):
+        norm = re.sub(r"\bcounty\b", "co", norm)
+        norm = re.sub(r"\bco\.", "co", norm)
+        norm = re.sub(r",?\s*\b(?:u\.s\.a\.|usa|united states(?: of america)?)\b\.?$", "", norm)
+        norm = re.sub(r"[.,;]+", " ", norm)
+        norm = re.sub(r"\s+", " ", norm).strip()
+    return norm
+
+
 def _analyze_claim_conflicts(st: store_mod.GenealogyStore) -> list[dict[str, Any]]:
     """Report people/fields with conflicting claim values across sources.
+
+    Only invariant single-valued identity fields (birth/death year/date/place,
+    burial place, sex, parents, maiden name) are compared across sources so
+    time-varying assertions (age, occupation, residence, relationship_to_head)
+    do not produce false conflicts.
 
     A conflict is marked `resolved: True` ONLY when an active (non-superseded),
     conclusive (`accept`/`reject`/`merge`/`split`, NOT `tentative`) decision covers
@@ -674,12 +697,15 @@ def _analyze_claim_conflicts(st: store_mod.GenealogyStore) -> list[dict[str, Any
     grouped: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
     for c in st.claims:
         pid = c.get("person_id")
-        field = (c.get("field") or "").strip().lower()
-        if not pid or not field:
+        raw_field = (c.get("field") or "").strip().lower()
+        norm_field = re.sub(r"[\s-]+", "_", raw_field)
+        if not pid or not norm_field:
+            continue
+        if not INVARIANT_CONFLICT_FIELD_RE.match(norm_field):
             continue
         raw_val = str(c.get("value") or "").strip()
-        norm_val = re.sub(r"\s+", " ", raw_val).lower()
-        grouped.setdefault((pid, field), {}).setdefault(norm_val, []).append(
+        norm_val = _normalize_conflict_value(norm_field, raw_val)
+        grouped.setdefault((pid, norm_field), {}).setdefault(norm_val, []).append(
             {
                 "claim_id": c.get("id"),
                 "source_id": c.get("source_id"),

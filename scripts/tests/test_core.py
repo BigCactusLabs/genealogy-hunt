@@ -1351,6 +1351,156 @@ class TestCoreGenealogyToolkit(unittest.TestCase):
         self.assertTrue((clean_dir / "tree-ged7.ged").exists())
         self.assertFalse((clean_dir / "tree-551.ged").exists())
 
+    def test_validation_parity_idempotency_mtime_conflicts_and_query_views(self) -> None:
+        summary = self._create_sample_tree()
+        gf_id = summary["temp_map"]["$p_gf"]
+        ggp_fam_id = summary["temp_map"]["$f_ggp"]
+
+        # 1. validate_search requires non-empty resume_cursor for blocked & incomplete
+        for oc in ("blocked", "incomplete"):
+            errs = schema.validate_search({
+                "id": "Q-0100",
+                "target_ids": [gf_id],
+                "repository": "NARA",
+                "method": "image_eye",
+                "outcome": oc,
+                "resume_cursor": None,
+            })
+            self.assertTrue(any("resume_cursor" in e for e in errs), oc)
+
+        # 2. apply_packet fails closed BEFORE saving on living search target or missing local file
+        living_search_pkt = _write_json(self.root / ".cache" / "living_q.json", {
+            "schema_version": 1,
+            "worker_id": "w-bad-q",
+            "searches": [{
+                "target_ids": ["P-0001"],
+                "repository": "NARA",
+                "host": "archive.org",
+                "collection": "1950 Census",
+                "method": "image_eye",
+                "outcome": "none",
+            }],
+        })
+        with self.assertRaises(ValueError) as ctx_liv:
+            apply_mod.apply_packet(self.root, living_search_pkt)
+        self.assertIn("living person", str(ctx_liv.exception))
+
+        missing_file_pkt = _write_json(self.root / ".cache" / "missing_f.json", {
+            "schema_version": 1,
+            "worker_id": "w-bad-f",
+            "new_sources": [{
+                "temp_id": "$s_miss",
+                "title": "Missing local scan",
+                "source_class": "original",
+                "info_class": "primary",
+                "read_method": "image",
+                "mentions_living": False,
+                "files": [{"path": "sources/does-not-exist.jpg", "mentions_living": False, "person_ids": [gf_id]}],
+            }],
+        })
+        with self.assertRaises(ValueError) as ctx_mf:
+            apply_mod.apply_packet(self.root, missing_file_pkt)
+        self.assertIn("missing file", str(ctx_mf.exception))
+
+        # 3. Transactional multi-packet batch: packet #2 failure rolls back packet #1 completely
+        good_pkt = _write_json(self.root / ".cache" / "batch_ok.json", {
+            "schema_version": 1,
+            "worker_id": "w-b1",
+            "new_sources": [{
+                "temp_id": "$s_ok",
+                "title": "Valid Source For Batch",
+                "source_class": "original",
+                "info_class": "primary",
+                "read_method": "image",
+                "mentions_living": False,
+                "files": [],
+            }],
+        })
+        st_before = store_mod.GenealogyStore(self.root)
+        src_count_before = len(st_before.sources)
+        with self.assertRaises(ValueError):
+            apply_mod.apply_packets(self.root, [good_pkt, living_search_pkt])
+        self.assertEqual(len(store_mod.GenealogyStore(self.root).sources), src_count_before)
+
+        # 4. Idempotency digest guard: applying good_pkt once works; re-applying raises DuplicatePacketError
+        res_once = apply_mod.apply_packet(self.root, good_pkt)
+        self.assertEqual(len(res_once["minted"]["sources"]), 1)
+        with self.assertRaises(apply_mod.DuplicatePacketError):
+            apply_mod.apply_packet(self.root, good_pkt)
+
+        # 5. store.save_all() preserves unchanged file mtime (prevents false profile_drift)
+        gf_file = self.root / "data" / "people" / f"{gf_id}.json"
+        old_ts = gf_file.stat().st_mtime - 600
+        os.utime(gf_file, (old_ts, old_ts))
+        mtime_before = gf_file.stat().st_mtime
+        store_mod.GenealogyStore(self.root).save_all()
+        self.assertEqual(gf_file.stat().st_mtime, mtime_before)
+
+        # 6. audit._analyze_claim_conflicts ignores time-varying fields & trivial punctuation, flags real birth_year conflict
+        s1_id = res_once["temp_map"]["$s_ok"]
+        conflict_pkt = _write_json(self.root / ".cache" / "claims_conf.json", {
+            "schema_version": 1,
+            "worker_id": "w-claims",
+            "new_sources": [{
+                "temp_id": "$s2",
+                "title": "Second Census",
+                "source_class": "original",
+                "info_class": "primary",
+                "read_method": "image",
+                "mentions_living": False,
+                "files": [],
+            }],
+            "claims": [
+                {"source_id": s1_id, "persona_name": "John Rivera", "person_id": gf_id, "field": "age", "value": "30", "quote": "30", "read_method": "image"},
+                {"source_id": "$s2", "persona_name": "John Rivera", "person_id": gf_id, "field": "age", "value": "40", "quote": "40", "read_method": "image"},
+                {"source_id": s1_id, "persona_name": "John Rivera", "person_id": gf_id, "field": "occupation", "value": "farmer", "quote": "farmer", "read_method": "image"},
+                {"source_id": "$s2", "persona_name": "John Rivera", "person_id": gf_id, "field": "occupation", "value": "carpenter", "quote": "carpenter", "read_method": "image"},
+                {"source_id": s1_id, "persona_name": "John Rivera", "person_id": gf_id, "field": "birthplace", "value": "Allegheny County, Pennsylvania, USA", "quote": "PA", "read_method": "image"},
+                {"source_id": "$s2", "persona_name": "John Rivera", "person_id": gf_id, "field": "birthplace", "value": "Allegheny Co., Pennsylvania", "quote": "PA", "read_method": "image"},
+                {"source_id": s1_id, "persona_name": "John Rivera", "person_id": gf_id, "field": "birth_year", "value": "1880", "quote": "1880", "read_method": "image"},
+                {"source_id": "$s2", "persona_name": "John Rivera", "person_id": gf_id, "field": "birth_year", "value": "1884", "quote": "1884", "read_method": "image"},
+            ],
+        })
+        apply_mod.apply_packet(self.root, conflict_pkt)
+        _, rep, _ = audit_mod.run_audit(self.root, current_year=2026)
+        fields_flagged = {c["field"] for c in rep["claim_conflicts"] if c["person_id"] == gf_id}
+        self.assertEqual(fields_flagged, {"birth_year"})
+
+        # 7. record_decision syncs P-XXXX and F-YYYY edge confidence reciprocally (probable -> confirmed)
+        c1_id = summary["temp_map"]["$c1"]
+        dec_res = apply_mod.record_decision(
+            root=self.root,
+            target=f"edge:{gf_id}->{ggp_fam_id}",
+            ruling="accept",
+            confidence="confirmed",
+            rationale="Confirmed by 1920 census and birth certificate.",
+            supporting_claims=[c1_id],
+        )
+        self.assertTrue(dec_res["decision_id"].startswith("D-"))
+        self.assertIsNotNone(dec_res["synced_edge"])
+        st_dec = store_mod.GenealogyStore(self.root)
+        pf_link = next(pf for pf in st_dec.people[gf_id]["parent_families"] if pf["family_id"] == ggp_fam_id)
+        ch_link = next(ch for ch in st_dec.families[ggp_fam_id]["children"] if ch["person_id"] == gf_id)
+        self.assertEqual(pf_link["confidence"], "confirmed")
+        self.assertEqual(pf_link["decision_id"], dec_res["decision_id"])
+        self.assertEqual(ch_link["confidence"], "confirmed")
+
+        # 8. people_flat, sources_flat, describe_query_schema, and multi-statement rejection
+        with self.assertRaises(ValueError):
+            store_mod.run_duckdb_query(self.root, "SELECT 1; SELECT 2;", engine="sqlite")
+        sch_sql = store_mod.describe_query_schema(self.root, engine="sqlite")
+        self.assertIn("people_flat", sch_sql)
+        self.assertIn("sources_flat", sch_sql)
+        rows_pf_sql = store_mod.run_duckdb_query(self.root, "SELECT id, full_name, birth_year FROM people_flat ORDER BY id", engine="sqlite")
+        self.assertTrue(any(r["id"] == gf_id and r["birth_year"] == 1880 for r in rows_pf_sql))
+        if store_mod._find_duckdb_bin():
+            sch_ddb = store_mod.describe_query_schema(self.root, engine="duckdb")
+            self.assertIn("people_flat", sch_ddb)
+            rows_pf_ddb = store_mod.run_duckdb_query(self.root, "SELECT id, full_name, birth_year FROM people_flat ORDER BY id", engine="duckdb")
+            self.assertTrue(any(r["id"] == gf_id and r["birth_year"] == 1880 for r in rows_pf_ddb))
+            rows_sf_ddb = store_mod.run_duckdb_query(self.root, "SELECT id, title, file_count FROM sources_flat", engine="duckdb")
+            self.assertGreaterEqual(len(rows_sf_ddb), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

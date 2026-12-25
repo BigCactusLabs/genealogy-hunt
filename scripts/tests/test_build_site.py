@@ -1085,6 +1085,21 @@ console.log(JSON.stringify([cases, pick({target: image}) === button, pick({targe
     def test_click_handler_looks_for_data_src_first(self):
         self.assertRegex(build_site._JS, r"const t = e\.target\.closest\('\[data-src\]'\) \|\| e\.target\.closest\('button, a, img")
 
+    def test_handoff_drops_superseded_searches(self):
+        root = self.scratch()
+        append(root, "searches", id="Q-0200", target_ids=["P-0004"], host="archive.org",
+               collection="Reel 100", query="ED 1", outcome="incomplete", resume_cursor="leaf n10")
+        append(root, "searches", id="Q-0201", target_ids=["P-0004"], host="archive.org",
+               collection="Reel 100", query="ED 1 resumed", outcome="found", supersedes=["Q-0200"])
+        append(root, "searches", id="Q-0202", target_ids=["P-0004"], host="archive.org",
+               collection="Reel 200", query="ED 2", outcome="incomplete", resume_cursor="leaf n20")
+        append(root, "searches", id="Q-0203", target_ids=["P-0004"], host="archive.org",
+               collection="Reel 200 follow-up", query="ED 2", outcome="found", notes="Closed Q-0202.")
+        _, texts, _ = self.build(root, clean=False)
+        handoff = texts["human-handoff.md"]
+        self.assertNotIn("Q-0200", handoff)
+        self.assertNotIn("Q-0202", handoff)
+
 
 class RuleTests(unittest.TestCase):
     def test_living_rule(self):

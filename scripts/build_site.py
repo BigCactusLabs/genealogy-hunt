@@ -1852,9 +1852,22 @@ def render_associates(site):
 
 
 def handoff_searches(site):
-    """Open searches only a person can finish. A later row that answers one closes it."""
+    """Open searches only a person can finish. A later row that answers or supersedes one closes it."""
     store, open_rows = site.store, {}
+    qid_re = re.compile(r"\bQ-\d{4}\b")
+    superseded = set()
+    for row in store.searches:
+        cur_id = str(row.get("id") or "")
+        for ref in _as_list(row.get("supersedes")):
+            if isinstance(ref, str) and ref and ref != cur_id:
+                superseded.add(ref)
+        blob = " ".join(str(row.get(k) or "") for k in ("collection", "query", "notes", "coverage"))
+        for ref in qid_re.findall(blob):
+            if cur_id and ref < cur_id:
+                superseded.add(ref)
     for index, row in enumerate(store.searches):
+        if row.get("id") in superseded:
+            continue
         key = json.dumps([sorted(map(str, _as_list(row.get("target_ids")))), row.get("host"), row.get("repository"),
                           row.get("collection"), row.get("query")], ensure_ascii=False)
         if row.get("outcome") in ("found", "none"):

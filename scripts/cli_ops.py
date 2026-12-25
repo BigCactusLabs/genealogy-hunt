@@ -727,14 +727,15 @@ def check_policies(
     cache_root: Path | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
-    config = archive_fetch.load_blocked_hosts(blocked_hosts_path)
-    default_delay = float(config.get("default_min_delay_sec", archive_fetch.DEFAULT_MIN_DELAY_SEC))
     croot = Path(cache_root) if cache_root else archive_fetch.default_cache_root()
+    config = archive_fetch.load_blocked_hosts(blocked_hosts_path, cache_root=croot)
+    default_delay = float(config.get("default_min_delay_sec", archive_fetch.DEFAULT_MIN_DELAY_SEC))
     now = now_ts if now_ts is not None else time.time()
 
     results: list[dict[str, Any]] = []
     for raw in targets:
         has_scheme = "://" in raw
+        has_path = has_scheme or ("/" in raw.strip().lstrip("/"))
         probe_url = raw if has_scheme else f"https://{raw.strip().lstrip('/')}"
         try:
             canon_url, scheme, host, port, parsed = archive_fetch.canonicalize_url(probe_url)
@@ -748,12 +749,19 @@ def check_policies(
         max_per_run = host_cfg.get("max_per_run") if host_cfg else None
         skip_robots = bool(host_cfg and host_cfg.get("skip_robots") is True)
         allowed_qs = host_cfg.get("allowed_query_substring") if host_cfg else None
+        allowed_paths = host_cfg.get("allowed_path_prefixes") if host_cfg else None
+        disallowed_paths = host_cfg.get("disallowed_path_prefixes") if host_cfg else None
 
         api_query_ok: bool | None = None
         if policy == "api_only" and has_scheme and allowed_qs:
             req_k, req_v = archive_fetch._parse_required_query_pair(allowed_qs, matched_key or host)
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
             api_query_ok = qs.get(req_k) == [req_v]
+
+        path_policy_ok: bool | None = None
+        path_policy_reason: str | None = None
+        if has_path and (allowed_paths or disallowed_paths):
+            path_policy_ok, path_policy_reason = archive_fetch.check_path_policy(parsed.path, host_cfg)
 
         robots_path = archive_fetch._robots_cache_path(scheme, host, port, croot)
         robots_info: dict[str, Any] = {"cached": False}
@@ -786,6 +794,8 @@ def check_policies(
         would_fetch = policy not in ("by_hand_only", "human_browser_only")
         if api_query_ok is False:
             would_fetch = False
+        if path_policy_ok is False:
+            would_fetch = False
         if not skip_robots and robots_info.get("cached") and robots_info.get("allowed") is False:
             would_fetch = False
         if cooldown_until is not None:
@@ -803,6 +813,10 @@ def check_policies(
             "skip_robots": skip_robots,
             "allowed_query_substring": allowed_qs,
             "api_query_ok": api_query_ok,
+            "allowed_path_prefixes": allowed_paths,
+            "disallowed_path_prefixes": disallowed_paths,
+            "path_policy_ok": path_policy_ok,
+            "path_policy_reason": path_policy_reason,
             "deceased_only": bool(host_cfg and host_cfg.get("deceased_only")),
             "strip_ssn": bool(host_cfg and host_cfg.get("strip_ssn")),
             "robots": robots_info,
@@ -810,6 +824,26 @@ def check_policies(
             "reason": (host_cfg or {}).get("reason"),
         })
 
+    return {"results": results, "overrides_path": config.get("overrides_path")}
+
+
+def clear_cooldowns(
+    targets: list[str],
+    *,
+    cache_root: Path | None = None,
+) -> dict[str, Any]:
+    """Clear active host cooldowns for one or more hostnames or URLs."""
+    croot = Path(cache_root) if cache_root else archive_fetch.default_cache_root()
+    results: list[dict[str, Any]] = []
+    for raw in targets:
+        probe_url = raw if "://" in raw else f"https://{raw.strip().lstrip('/')}"
+        try:
+            _, _, host, _, _ = archive_fetch.canonicalize_url(probe_url)
+        except ValueError as exc:
+            results.append({"input": raw, "valid": False, "error": str(exc)})
+            continue
+        res = archive_fetch.clear_host_cooldown(host, cache_root=croot)
+        results.append({"input": raw, "valid": True, **res})
     return {"results": results}
 
 
@@ -830,10 +864,16 @@ def format_policy_text(data: dict[str, Any]) -> str:
             flags.append("skip_robots")
         if r["allowed_query_substring"]:
             flags.append(f"requires:{r['allowed_query_substring']}")
+        if r.get("allowed_path_prefixes"):
+            flags.append("paths:" + ",".join(r["allowed_path_prefixes"]))
+        if r.get("disallowed_path_prefixes"):
+            flags.append("deny_paths:" + ",".join(r["disallowed_path_prefixes"]))
         flag_s = f" [{', '.join(flags)}]" if flags else ""
         lines.append(f"{r['host']} -> {verdict} (policy={r['policy']}, delay={r['min_delay_sec']}s, {cap_s}){flag_s}")
         if r["api_query_ok"] is False:
             lines.append(f"  query check: MISSING required {r['allowed_query_substring']}")
+        if r.get("path_policy_ok") is False:
+            lines.append(f"  path check:  BLOCKED ({r.get('path_policy_reason')})")
         rob = r["robots"]
         if rob.get("cached"):
             lines.append(f"  robots.txt:  cached ({rob.get('age_hours')}h old) -> {'allowed' if rob.get('allowed') else 'DISALLOWED'}")
@@ -868,6 +908,26 @@ def validate_packets(
                 dry_run=True,
                 force=force,
             )
+            # Also verify any staged_files[].src exist and have valid image/PDF magic bytes.
+            pkt_raw = json.loads(pkt_path.read_text(encoding="utf-8"))
+            staged_errs: list[str] = []
+            valid_media = {"jpg", "png", "gif", "webp", "tif", "bmp", "pdf"}
+            for s in pkt_raw.get("new_sources") or []:
+                if not isinstance(s, dict):
+                    continue
+                for idx, sf in enumerate(s.get("staged_files") or []):
+                    if not isinstance(sf, dict):
+                        continue
+                    sp = Path(str(sf.get("src") or "")).expanduser()
+                    if not sp.is_file():
+                        staged_errs.append(f"staged_files[{idx}].src missing: {sp}")
+                        continue
+                    mk = archive_fetch.detect_media_kind(sp.read_bytes()[:2048])
+                    if mk not in valid_media:
+                        staged_errs.append(f"staged_files[{idx}].src invalid media ({mk or 'unknown'}): {sp}")
+            if staged_errs:
+                raise ValueError("; ".join(staged_errs))
+
             results.append({
                 "packet": str(pkt_path),
                 "status": "valid",
