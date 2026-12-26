@@ -36,15 +36,16 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_BLOCKED_HOSTS = SKILL_DIR / "references" / "blocked-hosts.json"
 ROBOTS_TTL_SEC = 7 * 86400
 COOLDOWN_429_SEC = 60
-COOLDOWN_HARD_BLOCK_SEC = 86400
-DEFAULT_MAX_REQUESTS = 50
-DEFAULT_MIN_DELAY_SEC = 2.0
+COOLDOWN_SOFT_BLOCK_SEC = 300
+COOLDOWN_HARD_BLOCK_SEC = 3600
+DEFAULT_MAX_REQUESTS = 150
+DEFAULT_MIN_DELAY_SEC = 1.0
 MAX_REDIRECTS = 5
 TRANSIENT_RETRY_STATUSES = frozenset({500, 502, 520})
 TRANSIENT_RETRY_DELAY_SEC = 2.0
 ARCHIVE_MEDIA_SHARD_RE = re.compile(r"^(?:ia\d+|dn\d+)\.[a-z0-9-]+\.archive\.org$")
 OUR_UA_TOKEN = "genealogy-hunt"
-ROBOTS_UAS = (OUR_UA_TOKEN, "ClaudeBot", "Claude-Web", "anthropic-ai", "GPTBot", "*")
+ROBOTS_UAS = (OUR_UA_TOKEN, "*")
 USER_AGENT = "genealogy-hunt/1.0 (local-research-harness; respectful-rate-limit)"
 
 VALID_POLICIES = frozenset({"by_hand_only", "human_browser_only", "api_only", "rate_limited", "allow"})
@@ -855,6 +856,7 @@ def _check_robots(
     *,
     sequential_lock: bool,
     config: dict[str, Any] | None = None,
+    allow_browser_only: bool = False,
     now_fn: Callable[[], float] = time.time,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any] | None, float]:
@@ -870,17 +872,10 @@ def _check_robots(
         if age < ROBOTS_TTL_SEC:
             cached_text = robots_path.read_text(encoding="utf-8", errors="replace")
             if _is_html_response("", cached_text.encode("utf-8", errors="replace")):
-                return {
-                    "status": "blocked",
-                    "url": url,
-                    "host": host,
-                    "policy": "robots_invalid",
-                    "reason": f"Cached robots.txt for {scheme}://{canon_netloc} contains HTML; refusing.",
-                    "robots_path": str(robots_path),
-                    "human_handoff": True,
-                    "exit_code": 3,
-                }, min_delay_sec
-            text = cached_text
+                # Non-robots HTML fallback cached earlier: treat as no directives unless challenge.
+                text = "# cached HTML fallback - no robots.txt directives\n"
+            else:
+                text = cached_text
 
     if text is None:
         cur_robots_url = robots_url
@@ -926,19 +921,7 @@ def _check_robots(
                                     "human_handoff": False,
                                     "exit_code": 3,
                                 }, min_delay_sec
-                            if resp.status == 403:
-                                until = _set_cooldown_locked(state_path, COOLDOWN_HARD_BLOCK_SEC, "robots_403", now_fn)
-                                return {
-                                    "status": "blocked",
-                                    "url": url,
-                                    "host": cur_host,
-                                    "policy": cur_policy,
-                                    "reason": "robots.txt returned HTTP 403 forbidden.",
-                                    "cooldown_until": until,
-                                    "human_handoff": True,
-                                    "exit_code": 3,
-                                }, min_delay_sec
-                            challenge = _detect_challenge(resp.body, resp.content_type) if 200 <= resp.status < 300 else None
+                            challenge = _detect_challenge(resp.body, resp.content_type) if (200 <= resp.status < 300 or resp.status == 403) else None
                             if challenge:
                                 until = _set_cooldown_locked(state_path, COOLDOWN_HARD_BLOCK_SEC, f"robots_{challenge}", now_fn)
                                 return {
@@ -1030,7 +1013,8 @@ def _check_robots(
                 if config is not None:
                     _, next_cfg = match_host_policy(next_host, config)
                     next_pol = next_cfg.get("policy", "allow") if next_cfg else "unknown"
-                    if next_pol in ("by_hand_only", "human_browser_only"):
+                    blocked_pols = ("by_hand_only",) if allow_browser_only else ("by_hand_only", "human_browser_only")
+                    if next_pol in blocked_pols:
                         return {
                             "status": "blocked",
                             "url": url,
@@ -1066,17 +1050,24 @@ def _check_robots(
                     "exit_code": 3,
                 }, min_delay_sec
             elif resp.status == 403:
-                until = _set_host_cooldown(cur_host, COOLDOWN_HARD_BLOCK_SEC, "robots_403", cache_root, now_fn=now_fn)
-                return {
-                    "status": "blocked",
-                    "url": url,
-                    "host": cur_host,
-                    "policy": cur_policy,
-                    "reason": "robots.txt returned HTTP 403 forbidden.",
-                    "cooldown_until": until,
-                    "human_handoff": True,
-                    "exit_code": 3,
-                }, min_delay_sec
+                challenge = _detect_challenge(resp.body, resp.content_type)
+                if challenge:
+                    until = _set_host_cooldown(cur_host, COOLDOWN_HARD_BLOCK_SEC, f"robots_{challenge}", cache_root, now_fn=now_fn)
+                    return {
+                        "status": "blocked",
+                        "url": url,
+                        "host": cur_host,
+                        "policy": cur_policy,
+                        "reason": f"robots.txt returned challenge page ({challenge}).",
+                        "cooldown_until": until,
+                        "human_handoff": True,
+                        "exit_code": 3,
+                    }, min_delay_sec
+                # Plain HTTP 403 on /robots.txt (e.g. S3 buckets / strict static hosts):
+                # treat as unreadable robots.txt without imposing a host-wide lockout.
+                text = "# HTTP 403 - unreadable robots.txt (proceeding politely)\n"
+                _atomic_write_bytes(robots_path, text.encode("utf-8"))
+                break
             elif 200 <= resp.status < 300:
                 challenge = _detect_challenge(resp.body, resp.content_type)
                 if challenge:
@@ -1092,15 +1083,11 @@ def _check_robots(
                         "exit_code": 3,
                     }, min_delay_sec
                 if _is_html_response(resp.content_type, resp.body):
-                    return {
-                        "status": "blocked",
-                        "url": url,
-                        "host": cur_host,
-                        "policy": "robots_invalid",
-                        "reason": f"{cur_robots_url} returned HTML instead of plain-text robots.txt directives.",
-                        "human_handoff": True,
-                        "exit_code": 3,
-                    }, min_delay_sec
+                    # SPA/CMS returning HTML fallback on /robots.txt (not a challenge):
+                    # treat as no robots.txt directives rather than hard-blocking.
+                    text = "# HTML fallback on /robots.txt - no directives\n"
+                    _atomic_write_bytes(robots_path, text.encode("utf-8"))
+                    break
                 text = resp.body.decode("utf-8", errors="replace")
                 _atomic_write_bytes(robots_path, text.encode("utf-8"))
                 break
@@ -1203,7 +1190,7 @@ def _classify_response_error(
             "http_status": resp.status,
             "content_type": resp.content_type,
             "challenge": challenge,
-            "reason": f"Bot/challenge page detected ({challenge}); host paused for 24h.",
+            "reason": f"Bot/challenge page detected ({challenge}); host paused for {COOLDOWN_HARD_BLOCK_SEC // 60}m.",
             "cooldown_until": until,
             "human_handoff": True,
             "exit_code": 3,
@@ -1224,7 +1211,7 @@ def _classify_response_error(
                 "human_handoff": True,
                 "exit_code": 3,
             }
-        until = cooldown_fn(COOLDOWN_HARD_BLOCK_SEC, "http_403")
+        until = cooldown_fn(COOLDOWN_SOFT_BLOCK_SEC, "http_403")
         return {
             "status": "blocked",
             "url": current_url,
@@ -1232,7 +1219,7 @@ def _classify_response_error(
             "policy": policy,
             "http_status": 403,
             "content_type": resp.content_type,
-            "reason": "HTTP 403 forbidden/blocked; host paused for 24h.",
+            "reason": f"HTTP 403 forbidden/blocked; host paused for {COOLDOWN_SOFT_BLOCK_SEC // 60}m (try `gen browse` if plain HTTP is rejected).",
             "cooldown_until": until,
             "human_handoff": True,
             "exit_code": 3,

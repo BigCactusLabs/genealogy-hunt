@@ -20,6 +20,7 @@ Core inspection & workflow subcommands:
 
 Archive, imaging, OCR & ops subcommands:
     gen fetch    <url> ...
+    gen browse   [markdown|text|links|tables|extract|html|metadata|screenshot|eval|render|pdf|doctor] <url> ...
     gen scan     reels|reel-meta|fetch-leaves|crop|montage|strips|info|soundex|dm-soundex ...
     gen ocr      --hand print|script ...
     gen policy   <host-or-url...> [--clear-cooldown] [--json]
@@ -44,6 +45,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import apply as apply_mod
 import audit as audit_mod
+import browser_fetch as browser_mod
 import cli_ops
 import export_gedcom as export_mod
 import store as store_mod
@@ -52,6 +54,7 @@ import wave_ops
 
 _PASSTHROUGH_SCRIPTS = {
     "fetch": "archive_fetch.py",
+    "browse": "browser_fetch.py",
     "scan": "census_scan.py",
     "ocr": "ocr_guard.py",
 }
@@ -607,6 +610,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     duckdb_bin = store_mod._find_duckdb_bin()
     node_bin = shutil.which("node")
     installed_models = sorted(audit_mod.detect_installed_vlm_models())
+    bb = browser_mod.find_blood_browser()
     pw = _check_playwright_core(root)
 
     cache_dir = Path.home() / ".cache" / "genealogy"
@@ -624,6 +628,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             "heritage_installed": "heritage" in installed_models,
             "duckdb": duckdb_bin,
             "node": node_bin,
+            "blood_browser": bb,
             "playwright_core": pw,
         },
         "git": git_status,
@@ -645,6 +650,8 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  VLM OCR models:   {', '.join(installed_models) if installed_models else 'none detected'}")
         print(f"  duckdb:           {duckdb_bin or 'MISSING (will fall back to sqlite)'}")
         print(f"  node:             {node_bin or 'MISSING'}")
+        bb_desc = f"{bb['path']} ({bb['version']})" if bb.get("available") and bb.get("version") else (bb.get("path") if bb.get("available") else "MISSING (" + bb.get("detail", "") + ")")
+        print(f"  blood-browser:    {bb_desc}")
         print(
             f"  playwright-core:  {pw.get('path') if pw['available'] else 'MISSING (' + pw.get('detail', '') + ')'}"
         )
@@ -842,6 +849,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Passthrough subcommands registered here so `gen --help` documents every command.
     sub.add_parser("fetch", help="Tool-enforced HTTP archive fetcher (see `gen fetch --help`)")
+    sub.add_parser("browse", help="Policy-aware headless browser discovery & extraction via Blood Browser (see `gen browse --help`)")
     sub.add_parser("scan", help="Census/Soundex reels, leaves, crops, montages, strips & info (see `gen scan --help`)")
     sub.add_parser("ocr", help="Guardrailed local-ocr print/script HTR with bounded VLM batching (see `gen ocr --help`)")
 

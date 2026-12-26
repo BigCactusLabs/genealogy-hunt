@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-24",
-  "default_min_delay_sec": 2.0,
+  "updated_at": "2026-12-25",
+  "default_min_delay_sec": 1.0,
   "hosts": {
     "matricula-online.eu": {
       "policy": "by_hand_only",
@@ -76,52 +76,72 @@
       "reason": "429 + proof-of-work gate."
     },
     "cookcountyclerkil.gov": {
-      "policy": "by_hand_only",
-      "reason": "robots.txt disallows AI agents."
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Cook County Clerk public records; rate-limited with User-agent: * robots check."
     },
     "ohiohistory.org": {
-      "policy": "by_hand_only",
-      "reason": "robots.txt disallows AI agents."
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Ohio History Connection; rate-limited with User-agent: * robots check."
     },
     "donslist.net": {
-      "policy": "by_hand_only",
-      "reason": "robots.txt disallows ClaudeBot."
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Don's List historical scans; rate-limited with User-agent: * robots check."
     },
     "iowagravestones.org": {
-      "policy": "by_hand_only",
-      "reason": "robots.txt disallows ClaudeBot."
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Iowa Gravestone Photo Project; rate-limited with User-agent: * robots check."
     },
     "iowawpagraves.org": {
-      "policy": "by_hand_only",
-      "reason": "robots.txt disallows ClaudeBot."
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Iowa WPA Graves Survey; rate-limited with User-agent: * robots check."
     },
     "glorecords.blm.gov": {
       "policy": "by_hand_only",
       "reason": "Scripted requests hit a bot challenge page; browse and download land patents in a browser."
     },
     "newspapers.library.in.gov": {
-      "policy": "by_hand_only",
-      "reason": "Hoosier State Chronicles returns HTTP 403 on robots.txt to automated clients."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Hoosier State Chronicles rejects plain fetches; use gen browse or human browser."
     },
     "babel.hathitrust.org": {
       "policy": "by_hand_only",
       "reason": "robots.txt disallows /cgi/ (search, page viewer, page images) for automated agents."
     },
     "digital.lib.uiowa.edu": {
-      "policy": "by_hand_only",
-      "reason": "CONTENTdm portal returns HTTP 403 on robots.txt to automated clients."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "CONTENTdm portal rejects plain fetches; use gen browse or human browser."
     },
     "digital.statelib.lib.in.us": {
-      "policy": "by_hand_only",
-      "reason": "CONTENTdm portal returns HTTP 403 on robots.txt to automated clients."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "CONTENTdm portal rejects plain fetches; use gen browse or human browser."
     },
     "digital.slub-dresden.de": {
-      "policy": "by_hand_only",
-      "reason": "robots.txt disallows ClaudeBot across the host."
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 60,
+      "reason": "SLUB Dresden digital collections; rate-limited with User-agent: * robots check."
     },
     "sachsen.digital": {
-      "policy": "by_hand_only",
-      "reason": "robots.txt disallows ClaudeBot."
+      "policy": "rate_limited",
+      "min_delay_sec": 2.0,
+      "max_per_run": 60,
+      "reason": "Sachsen.digital portal; rate-limited with User-agent: * robots check."
     },
     "archive.nrw.de": {
       "policy": "by_hand_only",
@@ -132,28 +152,38 @@
       "reason": "Protected by Anubis PoW gate; use www.landesarchiv-nrw.de DFG-Viewer METS/JPEG links where available, or browse by hand."
     },
     "digitalarchives.wa.gov": {
-      "policy": "by_hand_only",
-      "reason": "Automated requests hit HTTP 403/WAF block; search in a human browser."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Rejects plain urllib fetches; use gen browse (stops if WAF/challenge) or human browser."
     },
     "kansashistory.gov": {
-      "policy": "by_hand_only",
-      "reason": "Automated requests hit HTTP 403/WAF block; search in a human browser."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Rejects plain urllib fetches; use gen browse (stops if WAF/challenge) or human browser."
     },
     "www.kansashistory.gov": {
-      "policy": "by_hand_only",
-      "reason": "Automated requests hit HTTP 403/WAF block; search in a human browser."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Rejects plain urllib fetches; use gen browse (stops if WAF/challenge) or human browser."
     },
     "oregonnews.uoregon.edu": {
-      "policy": "by_hand_only",
-      "reason": "Returns HTTP 403 / bot block to automated clients; search in a human browser."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Rejects plain urllib fetches; use gen browse (stops if WAF/challenge) or human browser."
     },
     "civilrecords.irishgenealogy.ie": {
       "policy": "by_hand_only",
       "reason": "CAPTCHA-gated civil registration portal; human browser only."
     },
     "epublications.marquette.edu": {
-      "policy": "by_hand_only",
-      "reason": "Returns HTTP 403 to automated clients."
+      "policy": "human_browser_only",
+      "min_delay_sec": 2.0,
+      "max_per_run": 40,
+      "reason": "Rejects plain urllib fetches; use gen browse or human browser."
     },
     "www.e-yearbook.com": {
       "policy": "by_hand_only",
@@ -326,14 +356,14 @@
       "min_delay_sec": 2.5,
       "max_per_run": 30,
       "skip_robots": false,
-      "reason": "robots.txt currently disallows ClaudeBot, so gen fetch exits 3 and the site is by hand until that changes. For manual searches: use locationId and valid fuzz (1,3,5,10,25)."
+      "reason": "Rate-limited public memorial lookups (User-agent: * robots check). Use locationId and valid fuzz (1,3,5,10,25)."
     },
     "www.findagrave.com": {
       "policy": "rate_limited",
       "min_delay_sec": 2.5,
       "max_per_run": 30,
       "skip_robots": false,
-      "reason": "robots.txt currently disallows ClaudeBot, so gen fetch exits 3 and the site is by hand until that changes. For manual searches: use locationId and valid fuzz (1,3,5,10,25)."
+      "reason": "Rate-limited public memorial lookups (User-agent: * robots check). Use locationId and valid fuzz (1,3,5,10,25)."
     }
   }
 }

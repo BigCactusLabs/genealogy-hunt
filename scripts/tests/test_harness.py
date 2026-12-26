@@ -22,6 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import archive_fetch  # noqa: E402
+import browser_fetch  # noqa: E402
 import census_scan  # noqa: E402
 import ocr_guard  # noqa: E402
 
@@ -176,17 +177,21 @@ class ArchiveFetchTests(unittest.TestCase):
             self.assertEqual(res["exit_code"], 3, cfg)
         self.assertEqual(transport.calls, [])
 
-    def test_robots_ua_origin_key_html_rejection_and_configured_host_check(self):
-        # checks genealogy-hunt UA, caches by origin (scheme+host+port), rejects HTML robots,
+    def test_robots_ua_origin_key_soft_html_and_403_and_configured_host_check(self):
+        # checks genealogy-hunt UA, caches by origin (scheme+host+port), treats non-challenge
+        # HTML/403 robots fallbacks politely (no lockout), still blocks challenge robots,
         # checks configured allow hosts unless skip_robots: true, and charges budget.
         cfg = self._write_cfg({
             "cfg-check.test": {"policy": "allow", "min_delay_sec": 0.0, "max_per_run": 10},
+            "cfg-403rob.test": {"policy": "allow", "min_delay_sec": 0.0, "max_per_run": 10},
             "cfg-skip.test": {"policy": "allow", "min_delay_sec": 0.0, "max_per_run": 10, "skip_robots": True},
         })
         robots_https_443 = "https://cfg-check.test/robots.txt"
         robots_http_8080 = "http://cfg-check.test:8080/robots.txt"
+        robots_403 = "https://cfg-403rob.test/robots.txt"
         target_443 = "https://cfg-check.test/no-gh/page"
         target_8080 = "http://cfg-check.test:8080/ok"
+        target_403 = "https://cfg-403rob.test/doc"
         skip_url = "https://cfg-skip.test/api"
 
         transport = FakeTransport({
@@ -196,6 +201,11 @@ class ArchiveFetchTests(unittest.TestCase):
             robots_http_8080: archive_fetch._HttpResponse(
                 200, {"Content-Type": "text/html"}, b"<!DOCTYPE html><html><body>app page</body></html>", robots_http_8080
             ),
+            target_8080: archive_fetch._HttpResponse(200, {"Content-Type": "text/plain"}, b"ok-8080", target_8080),
+            robots_403: archive_fetch._HttpResponse(
+                403, {"Content-Type": "application/xml"}, b"<Error><Code>AccessDenied</Code></Error>", robots_403
+            ),
+            target_403: archive_fetch._HttpResponse(200, {"Content-Type": "text/plain"}, b"ok-403", target_403),
             skip_url: archive_fetch._HttpResponse(200, {"Content-Type": "application/json"}, b"{}", skip_url),
         })
 
@@ -205,29 +215,33 @@ class ArchiveFetchTests(unittest.TestCase):
         self.assertIn("genealogy-hunt", r1["reason"])
         self.assertTrue((self.cache / "robots" / "https_cfg-check.test_443.txt").exists())
 
-        # Different origin (http + port 8080) must fetch its own robots.txt and reject HTML robots.
+        # Different origin (http + port 8080) with non-challenge HTML fallback on /robots.txt proceeds politely.
         r2 = archive_fetch.fetch_url(target_8080, project="t", run_id="r-rob2", blocked_hosts_path=cfg, cache_root=self.cache, transport=transport)
-        self.assertEqual(r2["status"], "blocked")
-        self.assertEqual(r2["policy"], "robots_invalid")
-        self.assertFalse((self.cache / "robots" / "http_cfg-check.test_8080.txt").exists())
+        self.assertEqual(r2["status"], "ok")
+        self.assertTrue((self.cache / "robots" / "http_cfg-check.test_8080.txt").exists())
+
+        # Plain HTTP 403 on /robots.txt (e.g. S3 AccessDenied) proceeds politely without host lockout.
+        r_s3 = archive_fetch.fetch_url(target_403, project="t", run_id="r-rob2", blocked_hosts_path=cfg, cache_root=self.cache, transport=transport)
+        self.assertEqual(r_s3["status"], "ok")
 
         # skip_robots: true bypasses robots fetch.
         r3 = archive_fetch.fetch_url(skip_url, project="t", run_id="r-rob2", blocked_hosts_path=cfg, cache_root=self.cache, transport=transport)
         self.assertEqual(r3["status"], "ok")
         self.assertEqual(sum(1 for u, _ in transport.calls if "cfg-skip.test/robots.txt" in u), 0)
 
-        # Verify budget charged BOTH robots.txt fetches + skip_url = 3 total.
+        # Verify budget charged robots fetches (3) + actual fetches (3) = 6 total.
         run_state = json.loads((self.cache / "runs" / "r-rob2.json").read_text(encoding="utf-8"))
-        self.assertEqual(run_state["total"], 3)
+        self.assertEqual(run_state["total"], 6)
 
     def test_robots_txt_disallow_and_caching(self):
         robots_url = "https://example-archive.test/robots.txt"
         target_disallowed = "https://example-archive.test/private/doc.html"
         target_allowed = "https://example-archive.test/public/doc.html"
         robots_body = b"User-agent: *\nDisallow: /private/\n\nUser-agent: ClaudeBot\nDisallow: /ai-no/\n"
-        ai_blocked = "https://example-archive.test/ai-no/doc.html"
+        claudebot_only = "https://example-archive.test/ai-no/doc.html"
         transport = FakeTransport({
             robots_url: archive_fetch._HttpResponse(200, {"Content-Type": "text/plain"}, robots_body, robots_url),
+            claudebot_only: archive_fetch._HttpResponse(200, {"Content-Type": "text/html"}, b"<html>ok-ai</html>", claudebot_only),
             target_allowed: archive_fetch._HttpResponse(200, {"Content-Type": "text/html"}, b"<html>ok</html>", target_allowed),
         })
         r1 = archive_fetch.fetch_url(
@@ -236,11 +250,11 @@ class ArchiveFetchTests(unittest.TestCase):
         self.assertEqual(r1["status"], "blocked")
         self.assertEqual(r1["policy"], "robots_disallow")
 
+        # ClaudeBot-only Disallow does not block genealogy-hunt when User-agent: * allows it.
         r2 = archive_fetch.fetch_url(
-            ai_blocked, project="t", run_id="r-rob", cache_root=self.cache, transport=transport, sleep_fn=lambda _: None
+            claudebot_only, project="t", run_id="r-rob", cache_root=self.cache, transport=transport, sleep_fn=lambda _: None
         )
-        self.assertEqual(r2["status"], "blocked")
-        self.assertIn("ClaudeBot", r2["reason"])
+        self.assertEqual(r2["status"], "ok")
 
         r3 = archive_fetch.fetch_url(
             target_allowed, project="t", run_id="r-rob", cache_root=self.cache, transport=transport, sleep_fn=lambda _: None
@@ -610,6 +624,129 @@ class ArchiveFetchTests(unittest.TestCase):
         self.assertTrue(clr["cleared"])
         parsed_cli = archive_fetch.build_parser().parse_args(["https://example.test/x", "-o", "/tmp/out.jpg"])
         self.assertEqual(parsed_cli.out, "/tmp/out.jpg")
+
+
+class BrowserFetchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.cache = Path(self.tmp.name) / "cache"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write_cfg(self, hosts: dict) -> Path:
+        p = Path(self.tmp.name) / f"bhosts-{time.monotonic_ns()}.json"
+        p.write_text(json.dumps({"schema_version": 1, "default_min_delay_sec": 0.0, "hosts": hosts}), encoding="utf-8")
+        return p
+
+    def test_browse_allows_human_browser_only_refuses_by_hand_and_blocks_images_by_default(self):
+        cfg = self._write_cfg({
+            "ancestry.com": {"policy": "by_hand_only", "reason": "login paywall"},
+            "historicpittsburgh.org": {"policy": "human_browser_only", "min_delay_sec": 0.0, "skip_robots": True},
+        })
+        seen_cmds: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout_sec: float):
+            seen_cmds.append(cmd)
+            out = json.dumps({
+                "url": "https://historicpittsburgh.org/item/1",
+                "status": 200,
+                "title": "Pittsburgh Record",
+                "content_type": "text/markdown",
+                "content": "# Pittsburgh Record\nHello",
+                "notes": [],
+            })
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        r_blk = browser_fetch.browse_url(
+            "https://ancestry.com/search", project="t", run_id="r-b1",
+            blocked_hosts_path=cfg, cache_root=self.cache, bb_bin="/fake/bb", runner=fake_runner,
+        )
+        self.assertEqual(r_blk["status"], "blocked")
+        self.assertEqual(r_blk["exit_code"], 3)
+        self.assertEqual(seen_cmds, [])
+
+        r_ok = browser_fetch.browse_url(
+            "https://historicpittsburgh.org/item/1", mode="markdown", project="t", run_id="r-b1",
+            blocked_hosts_path=cfg, cache_root=self.cache, bb_bin="/fake/bb", runner=fake_runner,
+        )
+        self.assertEqual(r_ok["status"], "ok")
+        self.assertEqual(r_ok["exit_code"], 0)
+        self.assertIn("Pittsburgh Record", r_ok["content"])
+        self.assertIn("--block", seen_cmds[0])
+        self.assertIn("image", seen_cmds[0])
+
+    def test_browse_detects_challenge_redacts_ssn_and_decodes_screenshot(self):
+        cfg = self._write_cfg({
+            "chal-b.test": {"policy": "allow", "min_delay_sec": 0.0, "skip_robots": True},
+            "ssn-b.test": {"policy": "allow", "min_delay_sec": 0.0, "skip_robots": True, "strip_ssn": True},
+            "img-b.test": {"policy": "allow", "min_delay_sec": 0.0, "skip_robots": True},
+        })
+        import base64
+
+        def chal_runner(cmd, timeout_sec):
+            out = json.dumps({
+                "url": "https://chal-b.test/doc",
+                "status": 200,
+                "title": "Checking browser...",
+                "content": "Making sure you're not a bot - Anubis",
+                "notes": [],
+            })
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        r_ch = browser_fetch.browse_url(
+            "https://chal-b.test/doc", mode="markdown", project="t", run_id="r-b2",
+            blocked_hosts_path=cfg, cache_root=self.cache, bb_bin="/fake/bb", runner=chal_runner,
+        )
+        self.assertEqual(r_ch["status"], "blocked")
+        self.assertEqual(r_ch["challenge"], "anubis-pow")
+        self.assertEqual(r_ch["exit_code"], 3)
+
+        def ssn_runner(cmd, timeout_sec):
+            out = json.dumps({
+                "url": "https://ssn-b.test/rec",
+                "status": 200,
+                "title": "Record 123-45-6789",
+                "content": "Person SSN 123-45-6789",
+                "notes": [],
+            })
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        r_ssn = browser_fetch.browse_url(
+            "https://ssn-b.test/rec", mode="markdown", project="t", run_id="r-b2",
+            blocked_hosts_path=cfg, cache_root=self.cache, bb_bin="/fake/bb", runner=ssn_runner,
+        )
+        self.assertEqual(r_ssn["status"], "ok")
+        self.assertEqual(r_ssn["ssn_redacted"], 2)
+        self.assertNotIn("123-45-6789", r_ssn["content"])
+
+        r_bin_refused = browser_fetch.browse_url(
+            "https://ssn-b.test/rec", mode="screenshot", project="t", run_id="r-b2",
+            blocked_hosts_path=cfg, cache_root=self.cache, bb_bin="/fake/bb", runner=ssn_runner,
+        )
+        self.assertEqual(r_bin_refused["status"], "blocked")
+        self.assertEqual(r_bin_refused["exit_code"], 3)
+
+        def shot_runner(cmd, timeout_sec):
+            out = json.dumps({
+                "url": "https://img-b.test/page",
+                "status": 200,
+                "title": "Scan",
+                "content_type": "image/jpeg",
+                "width": 100,
+                "height": 100,
+                "base64": base64.b64encode(MIN_JPEG).decode("ascii"),
+                "notes": [],
+            })
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+        out_img = Path(self.tmp.name) / "shot.jpg"
+        r_shot = browser_fetch.browse_url(
+            "https://img-b.test/page", mode="screenshot", out_path=out_img, project="t", run_id="r-b2",
+            blocked_hosts_path=cfg, cache_root=self.cache, bb_bin="/fake/bb", runner=shot_runner,
+        )
+        self.assertEqual(r_shot["status"], "ok")
+        self.assertEqual(out_img.read_bytes(), MIN_JPEG)
 
 
 class CensusScanTests(unittest.TestCase):

@@ -65,9 +65,10 @@ GOAL:
 {goal}
 
 TOOLS & RULES:
-- Use `gen policy`, `gen fetch`, `gen scan`, `gen validate`. Never bypass `gen fetch` with raw `curl`/`urllib`.
+- Use `gen policy`, `gen fetch`, `gen browse`, `gen scan`, `gen validate`. Never bypass `gen fetch`/`gen browse` with raw `curl`/`urllib`.
 - Quick CLI forms:
   - `gen fetch "<URL>" --project {project} --run-id {run_id} -o {derived_dir}<file>`
+  - `gen browse markdown "<URL>" --wait-for "<css>" --project {project} --run-id {run_id}` (Blood Browser for JS-rendered archives & `human_browser_only` portals; also `links|tables|extract|screenshot`)
   - `gen scan fetch-leaves <archive_org_id> --leaves 100-120 --width 2000 --project {project} --run-id {run_id}` (add `--full` ONLY for confirmed hits)
   - `gen scan crop <img.jpg> --region x0,y0,x1,y1 --out {derived_dir}<crop.jpg>`
   - `gen validate {packet_path} --root {repo_root}`

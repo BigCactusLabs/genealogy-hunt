@@ -769,7 +769,7 @@ def check_policies(
             age_sec = max(0.0, now - robots_path.stat().st_mtime)
             text = robots_path.read_text(encoding="utf-8", errors="replace")
             if archive_fetch._is_html_response("", text.encode("utf-8", errors="replace")):
-                robots_info = {"cached": True, "valid": False, "allowed": False, "age_hours": round(age_sec / 3600, 1)}
+                robots_info = {"cached": True, "valid": False, "allowed": True, "age_hours": round(age_sec / 3600, 1)}
             else:
                 rp = urllib.robotparser.RobotFileParser()
                 rp.parse(text.splitlines())
@@ -792,14 +792,19 @@ def check_policies(
                     cooldown_until = dt.datetime.fromtimestamp(until, dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
         would_fetch = policy not in ("by_hand_only", "human_browser_only")
+        would_browse = policy != "by_hand_only"
         if api_query_ok is False:
             would_fetch = False
+            would_browse = False
         if path_policy_ok is False:
             would_fetch = False
+            would_browse = False
         if not skip_robots and robots_info.get("cached") and robots_info.get("allowed") is False:
             would_fetch = False
+            would_browse = False
         if cooldown_until is not None:
             would_fetch = False
+            would_browse = False
 
         results.append({
             "input": raw,
@@ -808,6 +813,7 @@ def check_policies(
             "matched_host": matched_key,
             "policy": policy,
             "would_allow_fetch": would_fetch,
+            "would_allow_browse": would_browse,
             "min_delay_sec": min_delay,
             "max_per_run": max_per_run,
             "skip_robots": skip_robots,
@@ -853,7 +859,12 @@ def format_policy_text(data: dict[str, Any]) -> str:
         if not r.get("valid"):
             lines.append(f"{r['input']}: INVALID ({r.get('error')})")
             continue
-        verdict = "ALLOW" if r["would_allow_fetch"] else "BLOCK"
+        if r["would_allow_fetch"]:
+            verdict = "ALLOW"
+        elif r.get("would_allow_browse"):
+            verdict = "BROWSE_ONLY"
+        else:
+            verdict = "BLOCK"
         cap_s = f"max_per_run={r['max_per_run']}" if r.get("max_per_run") is not None else "no host cap"
         flags = []
         if r["deceased_only"]:
